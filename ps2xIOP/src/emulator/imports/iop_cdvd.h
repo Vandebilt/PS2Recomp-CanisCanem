@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 
@@ -35,6 +36,9 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
         [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
+        // The sector this drive numbers a file under the CD root with. False when the file is
+        // unknown, or when a disc image supplies the numbering instead.
+        [[nodiscard]] bool findSectorForHostFile(const std::filesystem::path &hostFile, uint32_t &sector);
 
     private:
         class Impl;

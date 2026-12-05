@@ -27,6 +27,15 @@
 #include <sstream>
 #include <utility>
 
+// The interpreter loop runs once per emulated IOP instruction, so its helpers must not cost a call each.
+#if defined(_MSC_VER)
+#define PS2X_IOP_FORCEINLINE __forceinline
+#define PS2X_IOP_NOINLINE __declspec(noinline)
+#else
+#define PS2X_IOP_FORCEINLINE inline __attribute__((always_inline))
+#define PS2X_IOP_NOINLINE __attribute__((noinline))
+#endif
+
 namespace ps2x::iop::detail
 {
     namespace
@@ -139,6 +148,7 @@ namespace ps2x::iop::detail
             spu2Output.clear();
             totalInstructions = 0;
             eeCycleCarry = 0;
+            rpcCredit = 0;
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -191,10 +201,15 @@ namespace ps2x::iop::detail
             (void)memory.attachMemoryCard(0, root + ".ps2");
         }
 
-        void schedulePendingDma()
+        // Runs after every interpreted instruction, so the empty check stays inline and the queue drain does not.
+        PS2X_IOP_FORCEINLINE void schedulePendingDma()
         {
-            if (!memory.hasDmaStart())
-                return;
+            if (memory.hasDmaStart())
+                scheduleDmaStarts();
+        }
+
+        void scheduleDmaStarts()
+        {
             while (const auto dma = memory.takeDmaStart())
             {
                 pendingDmaInterrupts[dma->irq] = totalCycles + dma->delayCycles;
@@ -237,7 +252,7 @@ namespace ps2x::iop::detail
             host.log(level, text);
         }
 
-        bool checkInterrupt(CpuState &cpu)
+        PS2X_IOP_FORCEINLINE bool checkInterrupt(CpuState &cpu)
         {
             const uint32_t status = cpu.cop0[12];
             if ((status & 1u) == 0u)
@@ -406,44 +421,69 @@ namespace ps2x::iop::detail
             return ImportDisposition::Missing;
         }
 
-        bool step(CpuState &cpu)
+        // The cold paths of step() stay out of line so the interpreter loop keeps a small frame.
+        PS2X_IOP_NOINLINE bool stepInvalidPc(CpuState &cpu)
         {
-            if (cpu.stopped)
-                return false;
             if (cpu.pc == kThreadReturnSentinel || cpu.pc == kCallReturnSentinel)
             {
                 cpu.stopped = true;
                 return false;
             }
-            if (physicalAddress(cpu.pc) >= kRamSize)
+            std::ostringstream out;
+            out << "[IOP] execution outside RAM pc=0x" << std::hex << cpu.pc;
+            log(LogLevel::Error, out.str());
+            cpu.stopped = true;
+            return false;
+        }
+
+        // thbase GetSystemTime and SysClock2USec: the calls a thread makes to read the clock.
+        static bool isClockQuery(const IopImportCall &import)
+        {
+            return (import.ordinal == 34u || import.ordinal == 40u) &&
+                   (iequals(import.library, "thbase") || iequals(import.library, "threadman"));
+        }
+
+        PS2X_IOP_NOINLINE bool stepImport(CpuState &cpu, const IopImportCall &import)
+        {
+            const ImportDisposition disposition = dispatchImport(import, cpu);
+            ++totalInstructions;
+            ++totalCycles;
+            if (disposition == ImportDisposition::JumpToGuest)
+                return true;
+            cpu.pc = cpu.gpr[31];
+            cpu.branchPending = false;
+            if (!isClockQuery(import))
+                ++spinOtherImports;
+            else if (++spinClockQueries >= 2u && spinOtherImports == 0u && callDepth == 0u &&
+                     cpuCore.storeCount() == spinStoreMark && !cpu.stopped)
             {
-                std::ostringstream out;
-                out << "[IOP] execution outside RAM pc=0x" << std::hex << cpu.pc;
-                log(LogLevel::Error, out.str());
-                cpu.stopped = true;
+                // Two clock reads and nothing else since the slice began: the thread is waiting for time to pass.
+                spinDetected = true;
                 return false;
             }
+            return !cpu.stopped;
+        }
+
+        PS2X_IOP_FORCEINLINE bool step(CpuState &cpu)
+        {
+            if (cpu.stopped)
+                return false;
+            if (cpu.pc == kThreadReturnSentinel || cpu.pc == kCallReturnSentinel || physicalAddress(cpu.pc) >= kRamSize)
+                return stepInvalidPc(cpu);
             if (checkInterrupt(cpu))
                 return true;
 
             // Import stubs are 'jr ra' followed by the ordinal; skip the registry for every other instruction.
+            // The word fetched here is handed to the core so each instruction is read from RAM once.
             constexpr uint32_t kJrRa = 0x03E00008u;
-            if (memory.read32(cpu.pc) == kJrRa)
+            const uint32_t instruction = memory.read32(cpu.pc);
+            if (instruction == kJrRa)
             {
                 if (const auto import = imports.decode(cpu.pc))
-                {
-                    const ImportDisposition disposition = dispatchImport(*import, cpu);
-                    ++totalInstructions;
-                    ++totalCycles;
-                    if (disposition == ImportDisposition::JumpToGuest)
-                        return true;
-                    cpu.pc = cpu.gpr[31];
-                    cpu.branchPending = false;
-                    return !cpu.stopped;
-                }
+                    return stepImport(cpu, *import);
             }
 
-            const bool running = cpuCore.executeInstruction(cpu);
+            const bool running = cpuCore.executeInstruction(cpu, instruction);
             schedulePendingDma();
             ++totalInstructions;
             ++totalCycles;
@@ -608,6 +648,20 @@ namespace ps2x::iop::detail
             servicingGuestCallbacks = false;
         }
 
+        // The next cycle at which something can happen on the IOP outside a running thread: a sleeping thread
+        // waking up, an interrupt, a timer, a guest callback or an SPU2 block boundary. `limit` bounds the answer.
+        uint64_t nextEventCycle(uint64_t limit)
+        {
+            uint64_t nextWake = kernel.nextWakeCycle(limit);
+            for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
+                nextWake = std::min(nextWake, completionCycle);
+            if (!pendingGuestCallbacks.empty())
+                nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+            nextWake = timrman.nextEventCycle(nextWake);
+            // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
+            return std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
+        }
+
         void runCycles(uint64_t cycles) noexcept
         {
             try
@@ -622,22 +676,26 @@ namespace ps2x::iop::detail
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
-                        uint64_t nextWake = kernel.nextWakeCycle(target);
-                        for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
-                            nextWake = std::min(nextWake, completionCycle);
-                        if (!pendingGuestCallbacks.empty())
-                            nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
-                        nextWake = timrman.nextEventCycle(nextWake);
-                        // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
-                        nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
+                        const uint64_t nextWake = nextEventCycle(target);
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }
                     const uint64_t before = totalCycles;
+                    spinClockQueries = 0u;
+                    spinOtherImports = 0u;
+                    spinStoreMark = cpuCore.storeCount();
+                    spinDetected = false;
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
+                    if (spinDetected)
+                    {
+                        // The thread only polls the clock, so running it for the rest of the batch cannot change anything
+                        // but the time. Let that time pass as it does for an idle IOP, up to the next event.
+                        spinDetected = false;
+                        totalCycles = std::max(totalCycles, std::min(target, nextEventCycle(target)));
+                    }
                 }
             }
             catch (...)
@@ -683,6 +741,7 @@ namespace ps2x::iop::detail
         // a more urgent thread is still iterating (CRI's PSM thread then calls through a freed vtable).
         RpcResult handleRpc(const RpcRequest &request)
         {
+            const uint64_t startCycle = totalCycles;
             const int priority = rpc.serverPriority(request.sid);
             // The request arrives as a SIF interrupt, so a thread stopped inside CpuSuspendIntr also keeps the
             // server out until it re-enables interrupts, whatever its priority.
@@ -692,7 +751,12 @@ namespace ps2x::iop::detail
             const uint64_t giveUp = totalCycles + kIopClockHz; // a busy-looping thread must not hang the EE
             while (mustWait() && totalCycles < giveUp)
                 runCycles(kSliceCycles);
-            return rpc.handleRpc(request, *this);
+            RpcResult result = rpc.handleRpc(request, *this);
+            // The EE waits for the reply with its own clock standing still, so this IOP time was spent ahead of
+            // the EE, not in addition to it: the EE time that follows answers for it (see runEeCycles). Past one
+            // video frame the rest is forgiven, so a long call never leaves the IOP frozen for as long as it ran.
+            rpcCredit = std::min(kMaxRpcCreditCycles, rpcCredit + (totalCycles - startCycle));
+            return result;
         }
 
         void advanceSpu2()
@@ -880,11 +944,19 @@ namespace ps2x::iop::detail
         std::vector<int16_t> spu2Output;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
+        // IOP cycles already spent answering EE RPCs that the EE clock has not yet advanced over.
+        static constexpr uint64_t kMaxRpcCreditCycles = kIopClockHz / 60u;
+        uint64_t rpcCredit = 0;
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
         bool servicingGuestCallbacks = false;
         uint32_t callDepth = 0u;
+        // A scheduled thread that, within one slice, only reads the clock twice or more is waiting for time to pass.
+        uint32_t spinClockQueries = 0u;
+        uint32_t spinOtherImports = 0u;
+        uint64_t spinStoreMark = 0u;
+        bool spinDetected = false;
         GuestCallback secrMcCommandHandler;
         GuestCallback secrMcDevIdHandler;
         GuestCallback checkKelfPathCallback;
@@ -928,11 +1000,20 @@ namespace ps2x::iop::detail
         return -1;
     }
 
+    bool IopEmulator::findDiscSector(const std::filesystem::path &hostFile, uint32_t &sector)
+    {
+        return m_impl->cdvd.findSectorForHostFile(hostFile, sector);
+    }
+
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
-        const uint64_t iopCycles = total / 8u;
+        uint64_t iopCycles = total / 8u;
         m_impl->eeCycleCarry = total % 8u;
+        // Time the IOP already spent inside an RPC has passed on both sides once, not twice.
+        const uint64_t credited = std::min(m_impl->rpcCredit, iopCycles);
+        m_impl->rpcCredit -= credited;
+        iopCycles -= credited;
         if (iopCycles)
             m_impl->runCycles(iopCycles);
     }

@@ -397,6 +397,10 @@ public:
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
     bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // COP0 Count: the free-running 294.912 MHz cycle counter shared by every guest thread. mfc0/mtc0 Count in
+    // recompiled code call these instead of touching a per-thread context field that nothing advances.
+    uint32_t readEeCount() noexcept;
+    void writeEeCount(uint32_t value) noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -429,7 +433,9 @@ public:
                                  uint32_t tadr,
                                  uint32_t chcr);
 
-    static inline bool isSpecialAddress(uint32_t addr)
+    // Forced: every guest load and store expands this, and the inline budget runs out inside the largest
+    // generated functions, which left an out-of-line call per access there.
+    static PS2_FORCEINLINE bool isSpecialAddress(uint32_t addr)
     {
         return Ps2IsSpecialAddress(addr);
     }
@@ -504,6 +510,7 @@ private:
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
     R5900Context m_cpuContext;
     std::unique_ptr<EeScheduler> m_eeScheduler;
+    uint32_t m_eeCountBias = 0u; // COP0 Count = (low 32 bits of the EE cycle clock) + bias; mtc0 Count moves the bias
     mutable std::mutex m_eeKernelStateMutex;
     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;

@@ -183,6 +183,143 @@ namespace
         std::memcpy(&value, rdram + addr, sizeof(value));
         return value;
     }
+
+    #pragma pack(push, 1)
+    struct TestElfHeader
+    {
+        uint8_t ident[16];
+        uint16_t type;
+        uint16_t machine;
+        uint32_t version;
+        uint32_t entry;
+        uint32_t phoff;
+        uint32_t shoff;
+        uint32_t flags;
+        uint16_t ehsize;
+        uint16_t phentsize;
+        uint16_t phnum;
+        uint16_t shentsize;
+        uint16_t shnum;
+        uint16_t shstrndx;
+    };
+
+    struct TestElfProgramHeader
+    {
+        uint32_t type;
+        uint32_t offset;
+        uint32_t vaddr;
+        uint32_t paddr;
+        uint32_t filesz;
+        uint32_t memsz;
+        uint32_t flags;
+        uint32_t align;
+    };
+    #pragma pack(pop)
+
+    static_assert(sizeof(TestElfHeader) == 52u, "Unexpected ELF header size.");
+    static_assert(sizeof(TestElfProgramHeader) == 32u, "Unexpected ELF program header size.");
+
+    // What the recording RPC server saw: the function number and request size of its last call, then the
+    // first seven words of the request buffer (word 0 is the address libsdr gives its own buffer).
+    constexpr uint32_t kRecordedRpcAddress = 0x00010600u;
+    struct RecordedRpc
+    {
+        uint32_t function;
+        uint32_t size;
+        uint32_t words[7];
+    };
+
+    // An IRX that registers an RPC server for `sid`, standing in for sdrdrv. Each call is stored at
+    // kRecordedRpcAddress and answered with `function + 0x1000` in the first word of the reply, which
+    // the server returns as its own request buffer.
+    std::vector<uint8_t> buildRecordingRpcIrx(uint32_t sid)
+    {
+        constexpr uint32_t kCodeOffset = 0x100u;
+        constexpr uint32_t kLoadAddress = 0x00010000u;
+        constexpr uint32_t kRegisterRpcStub = kLoadAddress + 0x114u;
+
+        TestElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = kLoadAddress; header.phoff = sizeof(TestElfHeader);
+        header.ehsize = sizeof(TestElfHeader); header.phentsize = sizeof(TestElfProgramHeader); header.phnum = 1u;
+
+        TestElfProgramHeader program{};
+        program.type = 1u; program.offset = kCodeOffset; program.vaddr = kLoadAddress; program.paddr = kLoadAddress;
+        program.filesz = 0x300u; program.memsz = 0x700u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,                                  // addiu sp, -0x20; sw ra, 0x1c(sp)
+            0x3C040001u, 0x34840480u,                                  // a0 = server data
+            0x3C050000u | (sid >> 16u), 0x34A50000u | (sid & 0xFFFFu), // a1 = sid
+            0x3C060001u, 0x34C60200u,                                  // a2 = server function
+            0x3C070001u, 0x34E70400u,                                  // a3 = server buffer
+            0xAFA00010u, 0xAFA00014u, 0xAFA00018u,                     // no completion function, buffer or queue
+            jal(kRegisterRpcStub), 0x00000000u,
+            0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
+        const uint32_t imports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x63666973u, 0x0000646Du, // "sifcmd"
+            0x03E00008u, 0x24000011u,                                 // sceSifRegisterRpc
+            0u, 0u,
+        };
+        const uint32_t handler[] = {
+            0x3C080001u,                           // t0 = 0x10000
+            0xAD040600u, 0xAD060604u,              // record the function number and the request size
+            0x8CA90000u, 0x00000000u, 0xAD090608u, // record request words 0..6
+            0x8CA90004u, 0x00000000u, 0xAD09060Cu,
+            0x8CA90008u, 0x00000000u, 0xAD090610u,
+            0x8CA9000Cu, 0x00000000u, 0xAD090614u,
+            0x8CA90010u, 0x00000000u, 0xAD090618u,
+            0x8CA90014u, 0x00000000u, 0xAD09061Cu,
+            0x8CA90018u, 0x00000000u, 0xAD090620u,
+            0x24891000u, 0xACA90000u,              // reply word 0 = function + 0x1000
+            0x00A01021u, 0x03E00008u, 0x00000000u, // return the request buffer as the reply
+        };
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        { std::memcpy(segment.data() + offset, data, size); };
+        put(0x000u, entry, sizeof(entry));
+        put(0x100u, imports, sizeof(imports));
+        put(0x200u, handler, sizeof(handler));
+
+        std::vector<uint8_t> image(kCodeOffset + segment.size(), 0u);
+        std::memcpy(image.data(), &header, sizeof(header));
+        std::memcpy(image.data() + sizeof(header), &program, sizeof(program));
+        std::memcpy(image.data() + kCodeOffset, segment.data(), segment.size());
+        return image;
+    }
+
+    // Loads the recording server into the emulated IOP, the way a game's sdrdrv.irx would be.
+    bool loadRecordingRpcServer(TestEnv &env, uint32_t sid)
+    {
+        constexpr uint32_t kStagingAddress = 0x00000100u;
+        const std::vector<uint8_t> image = buildRecordingRpcIrx(sid);
+        if (!env.runtime.writeIopMemory(kStagingAddress, image.data(), image.size()))
+        {
+            return false;
+        }
+        const ps2x::iop::ModuleLoadResult module = env.runtime.loadIopModuleBuffer(kStagingAddress);
+        return module.handled && module.moduleId > 0 && module.startResult == 0 &&
+               PS2IopTransport::canBindRpc(&env.runtime, sid);
+    }
+
+    // sceSdRemote(wait, command, a2..t3) as the game's libsdr call site passes it.
+    uint32_t callSdRemote(TestEnv &env, uint32_t command, std::array<uint32_t, 6> arguments)
+    {
+        setRegU32(env.ctx, 29, K_STACK_ADDR);
+        setRegU32(env.ctx, 4, 1u);
+        setRegU32(env.ctx, 5, command);
+        for (uint32_t index = 0u; index < arguments.size(); ++index)
+        {
+            setRegU32(env.ctx, 6 + static_cast<int>(index), arguments[index]);
+        }
+        ps2_stubs::sceSdRemote(env.rdram.data(), &env.ctx, &env.runtime);
+        return ::getRegU32(&env.ctx, 2);
+    }
 }
 
 void register_ps2_sif_rpc_tests()
@@ -489,6 +626,67 @@ void register_ps2_sif_rpc_tests()
                 t.Equals(env.rdram[kRecvAddr + index], static_cast<uint8_t>(0xA5),
                          "LIBSD should preserve the backend-owned response buffer");
             }
+        });
+
+        tc.Run("sceSdRemote sends libsd commands to the emulated sdrdrv server", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(loadRecordingRpcServer(env, IOP_SID_LIBSD),
+                     "the emulated IOP should serve LIBSD's SID once its IRX has started");
+
+            constexpr uint32_t kBlockTrans = 0x80E0u;
+            const std::array<uint32_t, 6> arguments{1u, 0x13u, 0x00012340u, 0x00003000u, 0x00012740u, 0x77u};
+            const uint32_t returned = callSdRemote(env, kBlockTrans, arguments);
+
+            RecordedRpc recorded{};
+            t.IsTrue(env.runtime.readIopMemory(kRecordedRpcAddress, &recorded, sizeof(recorded)),
+                     "the recorded request should be readable from IOP memory");
+            t.Equals(recorded.function, kBlockTrans, "the libsd command is the RPC function number");
+            t.Equals(recorded.size, 64u, "libsdr sends a 64-byte request");
+            for (uint32_t index = 0u; index < arguments.size(); ++index)
+            {
+                t.Equals(recorded.words[1u + index], arguments[index],
+                         "request words 1..6 carry the command's six value arguments");
+            }
+            t.IsTrue(recorded.words[0] != 0u, "request word 0 carries the address of libsdr's own buffer");
+            t.Equals(readGuestStruct<uint32_t>(env.rdram.data(), recorded.words[0]), kBlockTrans + 0x1000u,
+                     "the reply should land in libsdr's request buffer");
+            t.Equals(returned, kBlockTrans + 0x1000u,
+                     "sceSdRemote should return the first word of the server's reply");
+        });
+
+        tc.Run("sceSdRemote keeps its software model while only the HLE LIBSD route exists", [](TestCase &t)
+        {
+            TestEnv env;
+            const auto libsdModule = env.runtime.loadIopModule("rom0:LIBSD");
+            t.IsTrue(libsdModule.moduleId > 0, "the HLE LIBSD module should load");
+            t.IsTrue(PS2IopTransport::canBindRpc(&env.runtime, IOP_SID_LIBSD),
+                     "the HLE route should make LIBSD's SID bindable");
+
+            R5900Context initCtx{};
+            ps2_stubs::sceSdRemoteInit(env.rdram.data(), &initCtx, &env.runtime);
+
+            t.Equals(callSdRemote(env, 0x80E0u, {1u, 0x13u, 0x00012340u, 0x00003000u, 0x00012740u, 0u}), 0u,
+                     "the software model should still accept a block transfer");
+            t.Equals(callSdRemote(env, 0x8100u, {1u, 0u, 0u, 0u, 0u, 0u}), 0x00012B40u,
+                     "the software model should still advance the streaming ring");
+        });
+
+        tc.Run("sceSdRemote does not send commands libsdr lays out differently", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(loadRecordingRpcServer(env, IOP_SID_LIBSD),
+                     "the emulated IOP should serve LIBSD's SID once its IRX has started");
+
+            // 0x8160 registers an EE callback and 0x9000 carries a batch buffer pointer: neither fits the
+            // plain 64-byte request.
+            (void)callSdRemote(env, 0x8160u, {0u, 0x00123456u, 0u, 0u, 0u, 0u});
+            (void)callSdRemote(env, 0x9000u, {0u, 0x00200000u, 0x40u, 0u, 0u, 0u});
+
+            RecordedRpc recorded{};
+            t.IsTrue(env.runtime.readIopMemory(kRecordedRpcAddress, &recorded, sizeof(recorded)),
+                     "the recorded request should be readable from IOP memory");
+            t.Equals(recorded.function, 0u, "the sdrdrv server should not have seen either command");
         });
 
         tc.Run("hybrid bind before register waits then remaps", [](TestCase &t)

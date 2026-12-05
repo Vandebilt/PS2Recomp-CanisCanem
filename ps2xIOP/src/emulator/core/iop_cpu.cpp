@@ -54,8 +54,12 @@ namespace ps2x::iop::detail
 
     bool IopCpuCore::executeInstruction(IopCpuState &cpu)
     {
+        return executeInstruction(cpu, m_memory.read32(cpu.pc));
+    }
+
+    bool IopCpuCore::executeInstruction(IopCpuState &cpu, uint32_t instruction)
+    {
         const uint32_t pc = cpu.pc;
-        const uint32_t instruction = m_memory.read32(pc);
         const bool wasDelaySlot = cpu.branchPending;
         const uint32_t priorBranchTarget = cpu.branchTarget;
 
@@ -390,6 +394,7 @@ namespace ps2x::iop::detail
             break;
         }
         case 0x28:
+            ++m_storeCount;
             m_memory.write8(cpu.gpr[rs] + static_cast<uint32_t>(simm), static_cast<uint8_t>(cpu.gpr[rt]));
             break;
         case 0x29:
@@ -400,6 +405,7 @@ namespace ps2x::iop::detail
                 raiseException(cpu, 5u, pc, wasDelaySlot, address);
                 break;
             }
+            ++m_storeCount;
             m_memory.write16(address, static_cast<uint16_t>(cpu.gpr[rt]));
             break;
         }
@@ -425,6 +431,7 @@ namespace ps2x::iop::detail
                 result = value;
                 break;
             }
+            ++m_storeCount;
             m_memory.write32(aligned, result);
             break;
         }
@@ -436,6 +443,7 @@ namespace ps2x::iop::detail
                 raiseException(cpu, 5u, pc, wasDelaySlot, address);
                 break;
             }
+            ++m_storeCount;
             m_memory.write32(address, cpu.gpr[rt]);
             break;
         }
@@ -461,6 +469,7 @@ namespace ps2x::iop::detail
                 result = (old & 0x00FFFFFFu) | (value << 24u);
                 break;
             }
+            ++m_storeCount;
             m_memory.write32(aligned, result);
             break;
         }

@@ -169,6 +169,11 @@ namespace ps2x::iop
         return m_impl->emulator.findModuleByAddress(iopAddress);
     }
 
+    bool IopSubsystem::findDiscSector(const std::filesystem::path &hostFile, uint32_t &sector)
+    {
+        return m_impl->emulator.findDiscSector(hostFile, sector);
+    }
+
     void IopSubsystem::runEeCycles(uint64_t eeCycles) noexcept
     {
         m_impl->emulator.runEeCycles(eeCycles);
@@ -196,6 +201,11 @@ namespace ps2x::iop
         {
             return true;
         }
+        return m_impl->emulator.hasRpcServer(sid);
+    }
+
+    bool IopSubsystem::hasEmulatedRpcServer(uint32_t sid) const noexcept
+    {
         return m_impl->emulator.hasRpcServer(sid);
     }
 

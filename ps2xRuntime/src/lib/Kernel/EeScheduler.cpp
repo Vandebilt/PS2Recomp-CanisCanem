@@ -2,6 +2,8 @@
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
+#include "GuestSwitch.h"
+#include "VBlankPacing.h"
 
 #include <algorithm>
 #include <cassert>
@@ -32,7 +34,7 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
+    constexpr auto kVBlankPeriod = ee_pacing::kVBlankPeriod;
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -114,6 +116,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
     m_iopPendingEeCycles = 0u;
+    m_timerPendingCycles = 0u;
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
@@ -134,6 +137,9 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_gsVSyncCallbackSp = 0;
     m_runtime.memory().gs().vsyncTick.store(0u, std::memory_order_release);
     m_runtime.memory().resetEeTimers();
+    m_runtime.memory().setEeTimerFlushHook([](void *context)
+                                           { static_cast<EeScheduler *>(context)->flushEeTimers(); },
+                                           this);
 
     GuestThread main{};
     main.id = kMainThreadId;
@@ -319,6 +325,8 @@ void EeScheduler::run()
             publishSnapshot();
             throw;
         }
+        // A switch whose syscall stub was entered from here, not through dispatchGuestBranch, has nobody to consume it.
+        ee_switch::t_deferred = false;
 
         processPendingEvents();
         if (m_rescheduleRequested && m_currentThreadId != 0)
@@ -342,6 +350,12 @@ void EeScheduler::requestStop()
 {
     m_stopRequested.store(true, std::memory_order_release);
     m_checkpointPending.store(true, std::memory_order_release);
+    {
+        // A waiter tests the flag with the mutex held and then goes to sleep. Taking the mutex here puts the store either
+        // before that test or after the sleep has begun, where the notification below reaches it; without it the
+        // notification can fall between the test and the sleep, and a wait without a timeout never ends.
+        std::lock_guard lock(m_eventMutex);
+    }
     m_eventCv.notify_all();
 }
 
@@ -402,6 +416,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
     advanceGuestCycles(cycles);
+    flushEeTimers();
     flushIopCycles();
 }
 
@@ -409,8 +424,23 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
 {
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+    m_timerPendingCycles += elapsed;
     m_iopPendingEeCycles += elapsed;
+    if (m_timerPendingCycles >= kTimerBatchCycles)
+    {
+        flushEeTimers();
+    }
+}
+
+void EeScheduler::flushEeTimers() noexcept
+{
+    if (m_timerPendingCycles == 0u)
+    {
+        return;
+    }
+    const uint64_t pending = m_timerPendingCycles;
+    m_timerPendingCycles = 0u;
+    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(pending);
     if (m_pendingEeTimerInterrupts != 0u)
     {
         m_checkpointPending.store(true, std::memory_order_release);
@@ -785,6 +815,22 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
     GuestThread *self = currentThread();
     if (self && self->currentPriority == priority)
     {
+        // Yielding a priority nobody else shares puts the caller at the back of an otherwise empty queue: the dispatcher
+        // would pick it again and re-enter it where it stands. When nothing else could run (no other ready thread at or
+        // above this priority, no event, invocation, interrupt or stop pending) stay on the host stack instead. A guest
+        // that yields in a loop paid a C++ exception, two kernel snapshots and a dispatcher round trip per call.
+        if (!interruptSafe && !m_insideInterrupt && !m_rescheduleRequested && m_pendingInvocations.empty() &&
+            !hasReadyAtOrAbovePriority(priority))
+        {
+            // Same order as the dispatcher: the thread gets a fresh time slice, then the dispatch cycles are charged
+            // (flushing the timer and IOP batches on the way, as every checkpoint does). Only when that finds an event,
+            // timer interrupt, deadline or stop request due does the regular path below hand over to the dispatcher.
+            renewTimeSlice();
+            if (tryQuickCheckpoint(kGuestDispatchCycles) || !checkpointDue(kGuestDispatchCycles))
+            {
+                return KE_OK;
+            }
+        }
         enqueueReady(*self);
         m_currentThreadId = 0;
         m_rescheduleRequested = true;
@@ -843,6 +889,13 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
     publishSnapshot();
+    if (ee_switch::t_mayDefer)
+    {
+        // The syscall stub only returns from here (see GuestSwitch.h): let it, and let dispatchGuestBranch unwind the
+        // guest frames with returns instead of an exception that walks every one of them.
+        ee_switch::t_deferred = true;
+        return;
+    }
     throw EeDispatcherTransfer{};
 }
 
@@ -1512,12 +1565,16 @@ EeKernelSnapshot EeScheduler::snapshot() const
 
 void EeScheduler::publishSnapshot()
 {
-    EeKernelSnapshot next{};
+    // This runs at nearly every kernel call. The staging snapshot keeps the capacity of the vectors it swaps with
+    // m_snapshot, so a publication in steady state allocates nothing (three vectors per call before).
+    thread_local EeKernelSnapshot staging;
+    EeKernelSnapshot &next = staging;
     next.sequence = ++m_snapshotSequence;
     next.eeCycle = m_eeCycle;
     next.sliceEndCycle = m_sliceEndCycle;
     next.nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     next.runningThreadId = m_currentThreadId;
+    next.threads.clear();
     next.threads.reserve(m_threads.size());
     for (const auto &[id, item] : m_threads)
     {
@@ -1548,6 +1605,7 @@ void EeScheduler::publishSnapshot()
     }
     std::sort(next.threads.begin(), next.threads.end(), [](const auto &left, const auto &right)
               { return left.id < right.id; });
+    next.semaphores.clear();
     next.semaphores.reserve(m_semaphores.size());
     for (const auto &[id, item] : m_semaphores)
     {
@@ -1558,6 +1616,7 @@ void EeScheduler::publishSnapshot()
     }
     std::sort(next.semaphores.begin(), next.semaphores.end(), [](const auto &left, const auto &right)
               { return left.id < right.id; });
+    next.eventFlags.clear();
     next.eventFlags.reserve(m_eventFlags.size());
     for (const auto &[id, item] : m_eventFlags)
     {
@@ -1571,7 +1630,7 @@ void EeScheduler::publishSnapshot()
               { return left.id < right.id; });
     {
         std::lock_guard lock(m_snapshotMutex);
-        m_snapshot = std::move(next);
+        std::swap(m_snapshot, next);
     }
 }
 
@@ -1772,6 +1831,7 @@ void EeScheduler::processPendingEvents()
 {
     assertExecutor();
     processDueDeadlines();
+    flushEeTimers();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
     for (uint32_t timer = 0u; timer < 4u; ++timer)
@@ -1781,18 +1841,23 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
     {
-        std::lock_guard lock(m_eventMutex);
-        pending.swap(m_events);
-    }
-    for (const EeEvent &event : pending)
-    {
-        processEvent(event);
-    }
-
-    {
-        std::lock_guard lock(m_eventMutex);
+        std::unique_lock lock(m_eventMutex);
+        // This runs at every checkpoint and almost always finds nothing queued: constructing a deque allocates, so
+        // it exists only for the calls that have events, and the checkpoint flag below is set under the same lock.
+        if (!m_events.empty())
+        {
+            {
+                std::deque<EeEvent> pending;
+                pending.swap(m_events);
+                lock.unlock();
+                for (const EeEvent &event : pending)
+                {
+                    processEvent(event);
+                }
+            }
+            lock.lock();
+        }
         const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
         const bool cycleEventDue = nextEventCycle != 0u && m_eeCycle >= nextEventCycle;
         const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire);
@@ -1809,7 +1874,6 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = std::chrono::steady_clock::now();
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_eeCycle &&
@@ -1826,6 +1890,8 @@ void EeScheduler::processDueDeadlines()
                 return;
             }
 
+            // Only a due deadline needs the clock; reading it first made every checkpoint pay for it.
+            const auto now = std::chrono::steady_clock::now();
             if (now < pacingDeadline)
             {
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
@@ -1875,12 +1941,11 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
-                // A vblank that fired more than a period late (the GS or EE fell behind real
-                // time) is re-anchored to now. Chaining from the missed deadline would leave a
-                // backlog of past deadlines that fire back-to-back once the load drops, running
-                // the game faster than real time until the debt is repaid.
+                // The next deadlines chain from this one. A host slower than real time must not sleep
+                // for them, and a long debt must not be repaid by running faster than real time once
+                // the load drops (see ee_pacing::vblankHostBase).
                 const auto now = std::chrono::steady_clock::now();
-                const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                const auto hostBase = ee_pacing::vblankHostBase(now, scheduled.hostDeadline);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -2035,6 +2100,7 @@ void EeScheduler::waitForEvent()
     {
         return;
     }
+    flushEeTimers();
     const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
     if (m_deadlines.empty() && !hasTimerDeadline)

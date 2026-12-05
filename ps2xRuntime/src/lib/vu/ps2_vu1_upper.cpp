@@ -23,28 +23,46 @@ namespace
 // ============================================================================
 void VU1Interpreter::execUpper(uint32_t instr)
 {
-    m_currentUpperInstruction = instr;
     uint8_t dest = DEST(instr);
     uint8_t ft = FT(instr);
     uint8_t fs = FS(instr);
     uint8_t fd = FD(instr);
     uint8_t op = instr & 0x3F;
 
+    // Upper NOP (special group, selector 0x2F/0x30): nothing to execute or flag.
+    if (op >= 0x3Cu)
+    {
+        const uint32_t selector = (instr & 0x3u) | ((instr >> 4) & 0x7Cu);
+        if (selector == 0x2Fu || selector == 0x30u)
+            return;
+    }
+
     float *vd = m_state.vf[fd];
     float normalizedVs[4];
     float normalizedVt[4];
-    float normalizedAcc[4];
+#ifdef PS2X_VU1_HAS_SSE2
+    _mm_storeu_ps(normalizedVs, vuNormalizeFour(_mm_loadu_ps(m_state.vf[fs])));
+    _mm_storeu_ps(normalizedVt, vuNormalizeFour(_mm_loadu_ps(m_state.vf[ft])));
+#else
     for (uint32_t component = 0; component < 4u; ++component)
     {
         normalizedVs[component] = normalizeOperand(m_state.vf[fs][component]);
         normalizedVt[component] = normalizeOperand(m_state.vf[ft][component]);
-        normalizedAcc[component] = normalizeOperand(m_state.acc[component]);
     }
+#endif
     const float *vs = normalizedVs;
     const float *vt = normalizedVt;
-    const float *acc = normalizedAcc;
-    const float q = normalizeOperand(m_state.q);
-    const float i = normalizeOperand(m_state.i);
+    // ACC is normalized by the FMAC helpers that actually read it (MADD/MSUB/OPMSUB families).
+    const float *acc = m_state.acc;
+    // Q and I are only the broadcast operand of the *q / *i opcodes (0x1C-0x27) and of their accumulator
+    // forms (special group 0x3C-0x3F), so they are normalised only there.
+    float q = 0.0f;
+    float i = 0.0f;
+    if ((op >= 0x1Cu && op <= 0x27u) || op >= 0x3Cu)
+    {
+        q = vuNormalizeScalar(m_state.q);
+        i = vuNormalizeScalar(m_state.i);
+    }
     float result[4];
 
     // Upper opcode decoding (bits 5:0 of upper word)
@@ -55,10 +73,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x02:
     case 0x03: // ADDbc
     {
-        float bc = broadcast(vt, op & 3);
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] + bc;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Add, vd, vs, acc, &vt[op & 3], 0u, dest);
         return;
     }
     case 0x04:
@@ -66,10 +81,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x06:
     case 0x07: // SUBbc
     {
-        float bc = broadcast(vt, op & 3);
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] - bc;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Sub, vd, vs, acc, &vt[op & 3], 0u, dest);
         return;
     }
     case 0x08:
@@ -77,10 +89,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x0A:
     case 0x0B: // MADDbc
     {
-        float bc = broadcast(vt, op & 3);
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] + vs[c] * bc;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Madd, vd, vs, acc, &vt[op & 3], 0u, dest);
         return;
     }
     case 0x0C:
@@ -88,10 +97,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x0E:
     case 0x0F: // MSUBbc
     {
-        float bc = broadcast(vt, op & 3);
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] - vs[c] * bc;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Msub, vd, vs, acc, &vt[op & 3], 0u, dest);
         return;
     }
     case 0x10:
@@ -121,16 +127,11 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x1A:
     case 0x1B: // MULbc
     {
-        float bc = broadcast(vt, op & 3);
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] * bc;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Mul, vd, vs, acc, &vt[op & 3], 0u, dest);
         return;
     }
     case 0x1C: // MULq
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] * q;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Mul, vd, vs, acc, &q, 0u, dest);
         return;
     case 0x1D: // MAXi
         for (int c = 0; c < 4; c++)
@@ -138,9 +139,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         applyDest(vd, result, dest);
         return;
     case 0x1E: // MULi
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] * i;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Mul, vd, vs, acc, &i, 0u, dest);
         return;
     case 0x1F: // MINIi
         for (int c = 0; c < 4; c++)
@@ -148,59 +147,37 @@ void VU1Interpreter::execUpper(uint32_t instr)
         applyDest(vd, result, dest);
         return;
     case 0x20: // ADDq
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] + q;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Add, vd, vs, acc, &q, 0u, dest);
         return;
     case 0x21: // MADDq
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] + vs[c] * q;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Madd, vd, vs, acc, &q, 0u, dest);
         return;
     case 0x22: // ADDi
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] + i;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Add, vd, vs, acc, &i, 0u, dest);
         return;
     case 0x23: // MADDi
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] + vs[c] * i;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Madd, vd, vs, acc, &i, 0u, dest);
         return;
     case 0x24: // SUBq
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] - q;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Sub, vd, vs, acc, &q, 0u, dest);
         return;
     case 0x25: // MSUBq
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] - vs[c] * q;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Msub, vd, vs, acc, &q, 0u, dest);
         return;
     case 0x26: // SUBi
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] - i;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Sub, vd, vs, acc, &i, 0u, dest);
         return;
     case 0x27: // MSUBi
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] - vs[c] * i;
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Msub, vd, vs, acc, &i, 0u, dest);
         return;
     case 0x28: // ADD
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] + vt[c];
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Add, vd, vs, acc, vt, 1u, dest);
         return;
     case 0x29: // MADD
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] + vs[c] * vt[c];
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Madd, vd, vs, acc, vt, 1u, dest);
         return;
     case 0x2A: // MUL
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] * vt[c];
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Mul, vd, vs, acc, vt, 1u, dest);
         return;
     case 0x2B: // MAX
         for (int c = 0; c < 4; c++)
@@ -208,21 +185,13 @@ void VU1Interpreter::execUpper(uint32_t instr)
         applyDest(vd, result, dest);
         return;
     case 0x2C: // SUB
-        for (int c = 0; c < 4; c++)
-            result[c] = vs[c] - vt[c];
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Sub, vd, vs, acc, vt, 1u, dest);
         return;
     case 0x2D: // MSUB
-        for (int c = 0; c < 4; c++)
-            result[c] = acc[c] - vs[c] * vt[c];
-        applyFmacDest(vd, result, dest);
+        execFmac(FmacOp::Msub, vd, vs, acc, vt, 1u, dest);
         return;
     case 0x2E: // OPMSUB
-        result[0] = acc[0] - vs[1] * vt[2];
-        result[1] = acc[1] - vs[2] * vt[0];
-        result[2] = acc[2] - vs[0] * vt[1];
-        result[3] = 0.0f;
-        applyFmacDest(vd, result, dest);
+        execFmacCross(true, vd, vs, vt, acc, dest);
         return;
     case 0x2F: // MINI
         for (int c = 0; c < 4; c++)
@@ -249,10 +218,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         case 0x02:
         case 0x03: // ADDAbc
         {
-            float bc = broadcast(vt, specialOp & 3);
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] + bc;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Add, nullptr, vs, acc, &vt[specialOp & 3], 0u, dest);
             return;
         }
         case 0x04:
@@ -260,10 +226,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         case 0x06:
         case 0x07: // SUBAbc
         {
-            float bc = broadcast(vt, specialOp & 3);
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] - bc;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Sub, nullptr, vs, acc, &vt[specialOp & 3], 0u, dest);
             return;
         }
         case 0x08:
@@ -271,10 +234,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         case 0x0A:
         case 0x0B: // MADDAbc
         {
-            float bc = broadcast(vt, specialOp & 3);
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] + vs[c] * bc;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Madd, nullptr, vs, acc, &vt[specialOp & 3], 0u, dest);
             return;
         }
         case 0x0C:
@@ -282,10 +242,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         case 0x0E:
         case 0x0F: // MSUBAbc
         {
-            float bc = broadcast(vt, specialOp & 3);
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] - vs[c] * bc;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Msub, nullptr, vs, acc, &vt[specialOp & 3], 0u, dest);
             return;
         }
         case 0x10: // ITOF0
@@ -361,16 +318,11 @@ void VU1Interpreter::execUpper(uint32_t instr)
         case 0x1A:
         case 0x1B: // MULAbc
         {
-            float bc = broadcast(vt, specialOp & 3);
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] * bc;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Mul, nullptr, vs, acc, &vt[specialOp & 3], 0u, dest);
             return;
         }
         case 0x1C: // MULAq
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] * q;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Mul, nullptr, vs, acc, &q, 0u, dest);
             return;
         case 0x1D: // ABS
             for (int c = 0; c < 4; c++)
@@ -378,9 +330,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
             applyDest(vtDest, result, dest);
             return;
         case 0x1E: // MULAi
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] * i;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Mul, nullptr, vs, acc, &i, 0u, dest);
             return;
         case 0x1F: // CLIP
         {
@@ -415,76 +365,46 @@ void VU1Interpreter::execUpper(uint32_t instr)
             return;
         }
         case 0x20: // ADDAq
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] + q;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Add, nullptr, vs, acc, &q, 0u, dest);
             return;
         case 0x21: // MADDAq
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] + vs[c] * q;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Madd, nullptr, vs, acc, &q, 0u, dest);
             return;
         case 0x22: // ADDAi
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] + i;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Add, nullptr, vs, acc, &i, 0u, dest);
             return;
         case 0x23: // MADDAi
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] + vs[c] * i;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Madd, nullptr, vs, acc, &i, 0u, dest);
             return;
         case 0x24: // SUBAq
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] - q;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Sub, nullptr, vs, acc, &q, 0u, dest);
             return;
         case 0x25: // MSUBAq
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] - vs[c] * q;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Msub, nullptr, vs, acc, &q, 0u, dest);
             return;
         case 0x26: // SUBAi
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] - i;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Sub, nullptr, vs, acc, &i, 0u, dest);
             return;
         case 0x27: // MSUBAi
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] - vs[c] * i;
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Msub, nullptr, vs, acc, &i, 0u, dest);
             return;
         case 0x28: // ADDA
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] + vt[c];
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Add, nullptr, vs, acc, vt, 1u, dest);
             return;
         case 0x29: // MADDA
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] + vs[c] * vt[c];
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Madd, nullptr, vs, acc, vt, 1u, dest);
             return;
         case 0x2A: // MULA
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] * vt[c];
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Mul, nullptr, vs, acc, vt, 1u, dest);
             return;
         case 0x2C: // SUBA
-            for (int c = 0; c < 4; c++)
-                result[c] = vs[c] - vt[c];
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Sub, nullptr, vs, acc, vt, 1u, dest);
             return;
         case 0x2D: // MSUBA
-            for (int c = 0; c < 4; c++)
-                result[c] = acc[c] - vs[c] * vt[c];
-            applyFmacDestAcc(result, dest);
+            execFmac(FmacOp::Msub, nullptr, vs, acc, vt, 1u, dest);
             return;
         case 0x2E: // OPMULA
-            result[0] = vs[1] * vt[2];
-            result[1] = vs[2] * vt[0];
-            result[2] = vs[0] * vt[1];
-            result[3] = 0.0f;
-            applyFmacDestAcc(result, dest);
+            execFmacCross(false, nullptr, vs, vt, acc, dest);
             return;
         case 0x2F:
         case 0x30: // NOP

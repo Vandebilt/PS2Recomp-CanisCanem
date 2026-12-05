@@ -31,12 +31,17 @@ namespace ps2x::iop::detail
         explicit IopCpuCore(IopMemory &memory) noexcept;
 
         [[nodiscard]] bool executeInstruction(IopCpuState &cpu);
+        // Same, for callers that already fetched the word at cpu.pc.
+        [[nodiscard]] bool executeInstruction(IopCpuState &cpu, uint32_t instruction);
         void raiseException(IopCpuState &cpu, uint32_t code, uint32_t faultPc, bool delaySlot, std::optional<uint32_t> badAddress = std::nullopt) const;
+        // Store instructions executed so far; two readings tell whether the guest wrote memory in between.
+        [[nodiscard]] uint64_t storeCount() const noexcept { return m_storeCount; }
 
     private:
         static void writeRegister(IopCpuState &cpu, uint32_t reg, uint32_t value, uint32_t &writtenReg);
         static void scheduleLoad(uint32_t reg, uint32_t value, bool &scheduled, uint32_t &scheduledReg, uint32_t &scheduledValue);
 
         IopMemory &m_memory;
+        uint64_t m_storeCount = 0;
     };
 }

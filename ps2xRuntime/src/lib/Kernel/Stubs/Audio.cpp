@@ -1,10 +1,17 @@
 #include "Common.h"
 #include "Audio.h"
+#include "../Syscalls/RPC.h"
 
 namespace ps2_stubs
 {
     namespace
     {
+        constexpr uint32_t kLibSdRpcSid = 0x80000701u;
+        constexpr uint32_t kLibSdRequestBytes = 64u;
+        constexpr uint32_t kLibSdReplyBytes = 16u;
+        constexpr uint32_t kLibSdFrameBytes = 0x100u;
+        constexpr uint32_t kLibSdFirstCommand = 0x8000u;
+        constexpr uint32_t kLibSdLastCommand = 0x81FFu;
         constexpr uint32_t kLibSdCmdSetParam = 0x8010u;
         constexpr uint32_t kLibSdCmdVoiceTrans = 0x80D0u;
         constexpr uint32_t kLibSdCmdBlockTrans = 0x80E0u;
@@ -61,6 +68,79 @@ namespace ps2_stubs
             const uint32_t bank = (transfer.loop && halfSize != 0u && transfer.offset >= halfSize) ? 1u : 0u;
             return (bank << 24u) | position;
         }
+
+        // libsdr sends most commands to the sdrdrv IRX as one plain 64-byte request. These it lays out
+        // differently, so they never go through the plain request: the callback registrations (0x8160,
+        // 0x8170) keep an EE function pointer the runtime cannot call back yet, 0x8130, 0x8140 and
+        // 0x81A0..0x81D0 fold an argument into the function number or pass buffer pointers, and
+        // 0x9000..0x90F0 carry batch buffers.
+        bool sendsPlainRequest(uint32_t command)
+        {
+            if (command < kLibSdFirstCommand || command > kLibSdLastCommand)
+            {
+                return false;
+            }
+            switch (command)
+            {
+            case 0x8130u:
+            case 0x8140u:
+            case 0x8160u:
+            case 0x8170u:
+            case 0x81A0u:
+            case 0x81B0u:
+            case 0x81C0u:
+            case 0x81D0u:
+                return false;
+            default:
+                return true;
+            }
+        }
+
+        // The plain request, byte for byte as libsdr builds it: word 0 is the address of the request buffer
+        // itself, words 1..6 are the command's six value arguments (a2..t3). The 16-byte reply comes back
+        // over the start of the same buffer and its first word is the command's result.
+        bool callEmulatedSdrdrv(uint8_t *rdram,
+                                R5900Context *ctx,
+                                PS2Runtime *runtime,
+                                uint32_t command,
+                                uint32_t &result)
+        {
+            if (!runtime || !sendsPlainRequest(command))
+            {
+                return false;
+            }
+
+            // libsdr keeps this buffer in its own data. Here it lives where libsdr's frame would be, just
+            // below the caller's stack pointer, which nothing else uses while the call runs.
+            const uint32_t sp = getRegU32(ctx, 29);
+            if (sp < kLibSdFrameBytes)
+            {
+                return false;
+            }
+            const uint32_t buffer = (sp - kLibSdFrameBytes) & ~0x3Fu;
+            uint8_t *const guestBuffer = getMemPtr(rdram, buffer);
+            if (!guestBuffer)
+            {
+                return false;
+            }
+
+            std::array<uint32_t, kLibSdRequestBytes / sizeof(uint32_t)> request{};
+            request[0] = buffer;
+            for (uint32_t index = 0u; index < 6u; ++index)
+            {
+                request[1u + index] = getRegU32(ctx, 6 + static_cast<int>(index));
+            }
+            std::memcpy(guestBuffer, request.data(), sizeof(request));
+
+            if (!ps2_syscalls::callEmulatedIopRpc(rdram, ctx, runtime, kLibSdRpcSid, command,
+                                                  buffer, kLibSdRequestBytes,
+                                                  buffer, kLibSdReplyBytes))
+            {
+                return false;
+            }
+            std::memcpy(&result, guestBuffer, sizeof(result));
+            return true;
+        }
     }
 
     void resetAudioStubState()
@@ -76,9 +156,17 @@ namespace ps2_stubs
 
     void sceSdRemote(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)runtime;
-
         const uint32_t cmd = getRegU32(ctx, 5);
+
+        // With the game's own sdrdrv and libsd running in the emulated IOP, they do the work, SPU2 included.
+        uint32_t serverResult = 0u;
+        if (callEmulatedSdrdrv(rdram, ctx, runtime, cmd, serverResult))
+        {
+            setReturnU32(ctx, serverResult);
+            return;
+        }
+
+        // Otherwise this software model stands in for them.
         const uint32_t cmdArg0 = getRegU32(ctx, 6);
         const uint32_t cmdArg1 = getRegU32(ctx, 7);
         const uint32_t sp = getRegU32(ctx, 29);

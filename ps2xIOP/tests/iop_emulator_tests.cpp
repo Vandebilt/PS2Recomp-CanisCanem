@@ -1281,6 +1281,56 @@ int main()
     if (!expect(relocatedGpData == 0x47505250u,
                 "Physical RPC callback did not inherit the registering module's GP")) return 1;
 
+    // An RPC runs the IOP ahead of the EE: the EE waits for the reply and its own clock does not move. That IOP
+    // time has already passed, so the EE time that follows must not pay for it a second time, or the IOP (and
+    // the SPU2 mixed at its clock) runs faster than the EE whenever the game polls through RPCs.
+    iop.reset();
+    writeRpcServerIrx(host, 0x100u, lotrSoundSid, true);
+    if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Delaying RPC server did not restart")) return 1;
+    if (!expect(iop.writeMemory(0x00010300u, delayingHandler, sizeof(delayingHandler)),
+                "Could not reinstall the delaying RPC handler")) return 1;
+    {
+        const uint64_t cyclesBeforeRpc = iop.debugSnapshot().emulatorCycles;
+        if (!expect(iop.handleRpc(delayRequest).handled, "Delaying RPC was not handled twice")) return 1;
+        const uint64_t cyclesAfterRpc = iop.debugSnapshot().emulatorCycles;
+        const uint64_t rpcCycles = cyclesAfterRpc - cyclesBeforeRpc;
+        if (!expect(rpcCycles >= 36864u, "The RPC should have used at least 1 ms of IOP time")) return 1;
+        iop.runEeCycles(8u * rpcCycles);
+        if (!expect(iop.debugSnapshot().emulatorCycles == cyclesAfterRpc,
+                    "EE time equal to the IOP time an RPC used ran the IOP a second time")) return 1;
+        iop.runEeCycles(8u * 1000u);
+        if (!expect(iop.debugSnapshot().emulatorCycles - cyclesAfterRpc >= 1000u,
+                    "EE time past the credited RPC time did not run the IOP")) return 1;
+    }
+
+    // The credit stops at one video frame: a long RPC must not leave the IOP frozen for as long as it ran.
+    {
+        const uint32_t longDelayingHandler[] = {
+            0x27BDFFE0u, // addiu sp, sp, -0x20
+            0xAFBF001Cu, // sw    ra, 0x1c(sp)
+            0x3C040001u, // lui   a0, 1
+            0x348486A0u, // ori   a0, a0, 0x86A0 (100 ms)
+            0x0C004029u, // jal   0x100A4 (DelayThread stub)
+            0x00000000u, // nop
+            0x8FBF001Cu, // lw    ra, 0x1c(sp)
+            0x3C020001u, // lui   v0, 1
+            0x34420400u, // ori   v0, v0, 0x400
+            0x03E00008u, // jr    ra
+            0x27BD0020u, // addiu sp, sp, 0x20
+        };
+        if (!expect(iop.writeMemory(0x00010300u, longDelayingHandler, sizeof(longDelayingHandler)),
+                    "Could not install the long delaying RPC handler")) return 1;
+        constexpr uint64_t frameCycles = 36'864'000ull / 60u;
+        const uint64_t cyclesBeforeRpc = iop.debugSnapshot().emulatorCycles;
+        if (!expect(iop.handleRpc(delayRequest).handled, "Long delaying RPC was not handled")) return 1;
+        const uint64_t cyclesAfterRpc = iop.debugSnapshot().emulatorCycles;
+        if (!expect(cyclesAfterRpc - cyclesBeforeRpc >= 6u * frameCycles,
+                    "DelayThread(100 ms) in an RPC handler returned early")) return 1;
+        iop.runEeCycles(8u * (frameCycles + 1000u));
+        if (!expect(iop.debugSnapshot().emulatorCycles - cyclesAfterRpc >= 1000u,
+                    "A long RPC froze the IOP for longer than one frame of EE time")) return 1;
+    }
+
     iop.reset();
     writeExportProviderIrx(host, 0x100u);
     const ModuleLoadResult exportProvider = iop.loadModuleBuffer(0x100u);

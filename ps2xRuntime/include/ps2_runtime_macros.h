@@ -14,7 +14,7 @@
 
 #include "ps2_runtime.h"
 
-static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
+static PS2_FORCEINLINE int32_t Ps2ExtractEpi32(__m128i v, int index)
 {
     switch (index & 3)
     {
@@ -29,7 +29,7 @@ static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
     }
 }
 
-static inline int64_t Ps2ExtractEpi64(__m128i v, int index)
+static PS2_FORCEINLINE int64_t Ps2ExtractEpi64(__m128i v, int index)
 {
     if ((index & 1) == 0)
     {
@@ -275,22 +275,29 @@ inline bool ps2_fnormal(float r)
     return (std::bit_cast<uint32_t>(r) * 2u + 0x01000000u) >= 0x02000000u;
 }
 
+// A zero result (x - x, 0 * y, underflow) is common. When both operands are ordinary numbers the host value is
+// the PS2 value, which is also what the *_slow functions return for it, so it is accepted without the call.
+inline bool ps2_fzero(float a, float b, float r)
+{
+    return (std::bit_cast<uint32_t>(r) & 0x7FFFFFFFu) == 0u && !(ps2_fspecial(a) | ps2_fspecial(b));
+}
+
 inline float ps2_fadd(float a, float b)
 {
     const float r = a + b;
-    return ps2_fnormal(r) ? r : ps2_fadd_slow(a, b);
+    return (ps2_fnormal(r) || ps2_fzero(a, b, r)) ? r : ps2_fadd_slow(a, b);
 }
 
 inline float ps2_fsub(float a, float b)
 {
     const float r = a - b;
-    return ps2_fnormal(r) ? r : ps2_fsub_slow(a, b);
+    return (ps2_fnormal(r) || ps2_fzero(a, b, r)) ? r : ps2_fsub_slow(a, b);
 }
 
 inline float ps2_fmul(float a, float b)
 {
     const float r = a * b;
-    return ps2_fnormal(r) ? r : ps2_fmul_slow(a, b);
+    return (ps2_fnormal(r) || ps2_fzero(a, b, r)) ? r : ps2_fmul_slow(a, b);
 }
 
 inline float ps2_fdiv(float a, float b)
@@ -381,29 +388,68 @@ inline __m128 ps2_vmul(__m128 a, __m128 b)
 // Fast path: Direct RDRAM access (masked).
 // Slow path: Full runtime->Load/Store
 
-static inline bool Ps2FastRangeIsContiguous(uint32_t offset, uint32_t bytes)
+static PS2_FORCEINLINE bool Ps2FastRangeIsContiguous(uint32_t offset, uint32_t bytes)
 {
     return offset <= (PS2_RAM_SIZE - bytes);
 }
 
-static inline uint8_t Ps2FastRead8(const uint8_t *rdram, uint32_t addr)
+// Accesses that straddle the end of RDRAM wrap around. They are rare, so they live out of line: the inline fast paths
+// below stay tiny and carry no stack buffer (which would also force a /GS cookie into every generated function).
+static PS2_NOINLINE uint64_t Ps2FastReadWrapped(const uint8_t *rdram, uint32_t offset, uint32_t bytes)
+{
+    uint8_t wrapped[sizeof(uint64_t)] = {};
+    for (uint32_t i = 0; i < bytes; ++i)
+    {
+        wrapped[i] = rdram[(offset + i) & PS2_RAM_MASK];
+    }
+    uint64_t value;
+    std::memcpy(&value, wrapped, sizeof(value));
+    return value;
+}
+
+static PS2_NOINLINE __m128i Ps2FastRead128Wrapped(const uint8_t *rdram, uint32_t offset)
+{
+    alignas(16) uint8_t wrapped[sizeof(__m128i)];
+    for (uint32_t i = 0; i < sizeof(__m128i); ++i)
+    {
+        wrapped[i] = rdram[(offset + i) & PS2_RAM_MASK];
+    }
+    __m128i value;
+    std::memcpy(&value, wrapped, sizeof(value));
+    return value;
+}
+
+static PS2_NOINLINE void Ps2FastWriteWrapped(uint8_t *rdram, uint32_t offset, uint64_t value, uint32_t bytes)
+{
+    uint8_t wrapped[sizeof(uint64_t)];
+    std::memcpy(wrapped, &value, sizeof(value));
+    for (uint32_t i = 0; i < bytes; ++i)
+    {
+        rdram[(offset + i) & PS2_RAM_MASK] = wrapped[i];
+    }
+}
+
+static PS2_NOINLINE void Ps2FastWrite128Wrapped(uint8_t *rdram, uint32_t offset, __m128i value)
+{
+    alignas(16) uint8_t wrapped[sizeof(__m128i)];
+    std::memcpy(wrapped, &value, sizeof(value));
+    for (uint32_t i = 0; i < sizeof(__m128i); ++i)
+    {
+        rdram[(offset + i) & PS2_RAM_MASK] = wrapped[i];
+    }
+}
+
+static PS2_FORCEINLINE uint8_t Ps2FastRead8(const uint8_t *rdram, uint32_t addr)
 {
     return rdram[addr & PS2_RAM_MASK];
 }
 
-static inline uint16_t Ps2FastRead16(const uint8_t *rdram, uint32_t addr)
+static PS2_FORCEINLINE uint16_t Ps2FastRead16(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(uint16_t)))
     {
-        uint8_t wrapped[sizeof(uint16_t)];
-        for (uint32_t i = 0; i < sizeof(uint16_t); ++i)
-        {
-            wrapped[i] = rdram[(offset + i) & PS2_RAM_MASK];
-        }
-        uint16_t value;
-        std::memcpy(&value, wrapped, sizeof(value));
-        return value;
+        return static_cast<uint16_t>(Ps2FastReadWrapped(rdram, offset, sizeof(uint16_t)));
     }
 
     uint16_t value;
@@ -411,19 +457,12 @@ static inline uint16_t Ps2FastRead16(const uint8_t *rdram, uint32_t addr)
     return value;
 }
 
-static inline uint32_t Ps2FastRead32(const uint8_t *rdram, uint32_t addr)
+static PS2_FORCEINLINE uint32_t Ps2FastRead32(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(uint32_t)))
     {
-        uint8_t wrapped[sizeof(uint32_t)];
-        for (uint32_t i = 0; i < sizeof(uint32_t); ++i)
-        {
-            wrapped[i] = rdram[(offset + i) & PS2_RAM_MASK];
-        }
-        uint32_t value;
-        std::memcpy(&value, wrapped, sizeof(value));
-        return value;
+        return static_cast<uint32_t>(Ps2FastReadWrapped(rdram, offset, sizeof(uint32_t)));
     }
 
     uint32_t value;
@@ -431,19 +470,12 @@ static inline uint32_t Ps2FastRead32(const uint8_t *rdram, uint32_t addr)
     return value;
 }
 
-static inline uint64_t Ps2FastRead64(const uint8_t *rdram, uint32_t addr)
+static PS2_FORCEINLINE uint64_t Ps2FastRead64(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(uint64_t)))
     {
-        uint8_t wrapped[sizeof(uint64_t)];
-        for (uint32_t i = 0; i < sizeof(uint64_t); ++i)
-        {
-            wrapped[i] = rdram[(offset + i) & PS2_RAM_MASK];
-        }
-        uint64_t value;
-        std::memcpy(&value, wrapped, sizeof(value));
-        return value;
+        return Ps2FastReadWrapped(rdram, offset, sizeof(uint64_t));
     }
 
     uint64_t value;
@@ -451,19 +483,12 @@ static inline uint64_t Ps2FastRead64(const uint8_t *rdram, uint32_t addr)
     return value;
 }
 
-static inline __m128i Ps2FastRead128(const uint8_t *rdram, uint32_t addr)
+static PS2_FORCEINLINE __m128i Ps2FastRead128(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i)))
     {
-        alignas(16) uint8_t wrapped[sizeof(__m128i)];
-        for (uint32_t i = 0; i < sizeof(__m128i); ++i)
-        {
-            wrapped[i] = rdram[(offset + i) & PS2_RAM_MASK];
-        }
-        __m128i value;
-        std::memcpy(&value, wrapped, sizeof(value));
-        return value;
+        return Ps2FastRead128Wrapped(rdram, offset);
     }
 
     __m128i value;
@@ -471,70 +496,50 @@ static inline __m128i Ps2FastRead128(const uint8_t *rdram, uint32_t addr)
     return value;
 }
 
-static inline void Ps2FastWrite8(uint8_t *rdram, uint32_t addr, uint8_t value)
+static PS2_FORCEINLINE void Ps2FastWrite8(uint8_t *rdram, uint32_t addr, uint8_t value)
 {
     rdram[addr & PS2_RAM_MASK] = value;
 }
 
-static inline void Ps2FastWrite16(uint8_t *rdram, uint32_t addr, uint16_t value)
+static PS2_FORCEINLINE void Ps2FastWrite16(uint8_t *rdram, uint32_t addr, uint16_t value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(uint16_t)))
     {
-        uint8_t wrapped[sizeof(uint16_t)];
-        std::memcpy(wrapped, &value, sizeof(value));
-        for (uint32_t i = 0; i < sizeof(uint16_t); ++i)
-        {
-            rdram[(offset + i) & PS2_RAM_MASK] = wrapped[i];
-        }
+        Ps2FastWriteWrapped(rdram, offset, value, sizeof(uint16_t));
         return;
     }
     std::memcpy(rdram + offset, &value, sizeof(value));
 }
 
-static inline void Ps2FastWrite32(uint8_t *rdram, uint32_t addr, uint32_t value)
+static PS2_FORCEINLINE void Ps2FastWrite32(uint8_t *rdram, uint32_t addr, uint32_t value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(uint32_t)))
     {
-        uint8_t wrapped[sizeof(uint32_t)];
-        std::memcpy(wrapped, &value, sizeof(value));
-        for (uint32_t i = 0; i < sizeof(uint32_t); ++i)
-        {
-            rdram[(offset + i) & PS2_RAM_MASK] = wrapped[i];
-        }
+        Ps2FastWriteWrapped(rdram, offset, value, sizeof(uint32_t));
         return;
     }
     std::memcpy(rdram + offset, &value, sizeof(value));
 }
 
-static inline void Ps2FastWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
+static PS2_FORCEINLINE void Ps2FastWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(uint64_t)))
     {
-        uint8_t wrapped[sizeof(uint64_t)];
-        std::memcpy(wrapped, &value, sizeof(value));
-        for (uint32_t i = 0; i < sizeof(uint64_t); ++i)
-        {
-            rdram[(offset + i) & PS2_RAM_MASK] = wrapped[i];
-        }
+        Ps2FastWriteWrapped(rdram, offset, value, sizeof(uint64_t));
         return;
     }
     std::memcpy(rdram + offset, &value, sizeof(value));
 }
 
-static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
+static PS2_FORCEINLINE void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
     if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i)))
     {
-        alignas(16) uint8_t wrapped[sizeof(__m128i)];
-        std::memcpy(wrapped, &value, sizeof(value));
-        for (uint32_t i = 0; i < sizeof(__m128i); ++i)
-        {
-            rdram[(offset + i) & PS2_RAM_MASK] = wrapped[i];
-        }
+        Ps2FastWrite128Wrapped(rdram, offset, value);
         return;
     }
     std::memcpy(rdram + offset, &value, sizeof(value));
@@ -900,6 +905,85 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define PS2_PMFHL_SH(ctx) ps2_pmfhl(ctx, 4)
 #define PS2_PMTHL_LW(ctx, value) ps2_pmthl_lw(ctx, value)
 
+// CVT.W.S truncates toward zero; magnitudes of 2^31 and above saturate by sign.
+inline int32_t ps2_cvt_w_s(float x)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(x);
+    if ((bits & PS2_FLOAT_EXP_MASK) <= 0x4E800000u)
+        return static_cast<int32_t>(x);
+    return (bits & PS2_FLOAT_SIGN_MASK) ? INT32_MIN : INT32_MAX;
+}
+
+// MAX.S and MIN.S order values as sign and magnitude, so exponent 255 is just large.
+inline float ps2_fmax(float a, float b)
+{
+    const int32_t x = std::bit_cast<int32_t>(a), y = std::bit_cast<int32_t>(b);
+    return std::bit_cast<float>((x < 0 && y < 0) ? (x < y ? x : y) : (x > y ? x : y));
+}
+
+inline float ps2_fmin(float a, float b)
+{
+    const int32_t x = std::bit_cast<int32_t>(a), y = std::bit_cast<int32_t>(b);
+    return std::bit_cast<float>((x < 0 && y < 0) ? (x > y ? x : y) : (x < y ? x : y));
+}
+
+// VU DIV, SQRT and RSQRT into Q, as the VU interpreter does them: exponent 0 reads as
+// zero, exponent 255 clamps to the largest finite value, and a zero divisor gives it too.
+inline float ps2_vu_clamp(float x)
+{
+    uint32_t bits = std::bit_cast<uint32_t>(x);
+    if ((bits & PS2_FLOAT_EXP_MASK) == 0u)
+        bits &= PS2_FLOAT_SIGN_MASK;
+    else if ((bits & PS2_FLOAT_EXP_MASK) == PS2_FLOAT_EXP_MASK)
+        bits = (bits & PS2_FLOAT_SIGN_MASK) | 0x7F7FFFFFu;
+    return std::bit_cast<float>(bits);
+}
+
+inline float ps2_vu_signed_max(bool negative)
+{
+    return std::bit_cast<float>(negative ? 0xFF7FFFFFu : 0x7F7FFFFFu);
+}
+
+inline float ps2_vu_qdiv(float fs, float ft)
+{
+    const float n = ps2_vu_clamp(fs), d = ps2_vu_clamp(ft);
+    if (d == 0.0f)
+        return ps2_vu_signed_max(std::signbit(n) != std::signbit(d));
+    return ps2_vu_clamp(n / d);
+}
+
+inline float ps2_vu_qsqrt(float ft)
+{
+    return std::sqrt(std::fabs(ps2_vu_clamp(ft)));
+}
+
+inline float ps2_vu_qrsqrt(float fs, float ft)
+{
+    const float n = ps2_vu_clamp(fs), root = ps2_vu_qsqrt(ft);
+    if (root == 0.0f)
+        return ps2_vu_signed_max(std::signbit(n));
+    return ps2_vu_clamp(n / root);
+}
+
+// CLIP compares x, y and z against +-|w| as sign-and-magnitude integers, like the VU
+// interpreter; the flags are +x -x +y -y +z -z.
+inline uint32_t ps2_vu_clip(__m128 fs, float w)
+{
+    const uint32_t wBits = std::bit_cast<uint32_t>(w);
+    const int32_t limit = (wBits & PS2_FLOAT_EXP_MASK) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
+    alignas(16) uint32_t lanes[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(lanes), _mm_castps_si128(fs));
+    uint32_t flags = 0u;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (static_cast<int32_t>(lanes[axis]) > limit)
+            flags |= 1u << (2 * axis);
+        if (static_cast<int32_t>(lanes[axis] ^ PS2_FLOAT_SIGN_MASK) > limit)
+            flags |= 2u << (2 * axis);
+    }
+    return flags;
+}
+
 // FPU (COP1) operations
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
 #define FPU_ADD_S(a, b) ps2_fadd((float)(a), (float)(b))
@@ -921,24 +1005,33 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+#define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
+#define FPU_MIN_S(a, b) ps2_fmin((float)(a), (float)(b))
+#define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b))
+#define PS2_VU_QDIV(fs, ft) ps2_vu_qdiv((float)(fs), (float)(ft))
+#define PS2_VU_QSQRT(ft) ps2_vu_qsqrt((float)(ft))
+#define PS2_VU_QRSQRT(fs, ft) ps2_vu_qrsqrt((float)(fs), (float)(ft))
+#define PS2_VU_CLIP(fs, w) ps2_vu_clip((__m128)(fs), (float)(w))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+// Compares order PS2 values: exponent 255 is a large number, exponent 0 is zero, and
+// nothing is unordered.
+#define PS2_FPU_VALUE(a) ps2_to_double((float)(a))
 #define FPU_C_F_S(a, b) (0)
-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_UN_S(a, b) (0)
+#define FPU_C_EQ_S(a, b) (PS2_FPU_VALUE(a) == PS2_FPU_VALUE(b))
+#define FPU_C_UEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_OLT_S(a, b) (PS2_FPU_VALUE(a) < PS2_FPU_VALUE(b))
+#define FPU_C_ULT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_OLE_S(a, b) (PS2_FPU_VALUE(a) <= PS2_FPU_VALUE(b))
+#define FPU_C_ULE_S(a, b) FPU_C_OLE_S(a, b)
 #define FPU_C_SF_S(a, b) (0)
-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_NGLE_S(a, b) (0)
+#define FPU_C_SEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_NGL_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_LT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_NGE_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_LE_S(a, b) FPU_C_OLE_S(a, b)
+#define FPU_C_NGT_S(a, b) FPU_C_OLE_S(a, b)
 
 // QFSRV: Quadword Funnel Shift Right Variable
 // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.
@@ -1023,9 +1116,12 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 }
 #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
 #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
-#define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
+// PEXEH swaps halfwords 0 and 2 of each doubleword ([h2,h1,h0,h3]); PEXCH swaps halfwords 1 and 2 ([h0,h2,h1,h3]).
+#define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(3, 0, 1, 2)), _MM_SHUFFLE(3, 0, 1, 2))
+#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(3, 0, 1, 2))
+#define PS2_PEXCH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))
+#define PS2_PEXCW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(3, 1, 2, 0))
+#define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(3, 0, 2, 1))
 
 // Additional VU0 operations
 #define PS2_VSQRT(x) sqrtf(x)
@@ -1037,7 +1133,7 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define GPR_S64(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0LL : PS2_EXTRACT_EPI64_0(ctx_ptr->r[reg_idx]))
 #define GPR_VEC(ctx_ptr, reg_idx) ((reg_idx == 0) ? _mm_setzero_si128() : ctx_ptr->r[reg_idx])
 
-static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
+static PS2_FORCEINLINE void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
 {
     if (reg != 0)
     {

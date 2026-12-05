@@ -550,17 +550,34 @@ namespace ps2_syscalls
 
         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
-        uint32_t heapLimit = kDefaultGuestHeapEnd;
+
+        // The console ends the heap where the main thread stack begins. crt0 calls SetupHeap right
+        // after SetupThread, so that is one stack size below the current stack pointer.
+        uint32_t heapEnd = kDefaultGuestHeapEnd;
+        if (runtime)
+        {
+            const GuestThread *mainThread = runtime->eeScheduler().thread(EeScheduler::kMainThreadId);
+            const uint32_t sp = getRegU32(ctx, 29) & 0x1FFFFFFFu;
+            if (mainThread && mainThread->stackSize != 0u && sp > mainThread->stackSize)
+            {
+                const uint32_t stackBottom = sp - mainThread->stackSize;
+                if (stackBottom > heapBase && stackBottom < PS2_RAM_SIZE)
+                {
+                    heapEnd = stackBottom;
+                }
+            }
+        }
+        uint32_t heapLimit = heapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
         {
             const uint64_t candidate = static_cast<uint64_t>(heapBase) + static_cast<uint64_t>(heapSize);
-            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, kDefaultGuestHeapEnd));
+            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, heapEnd));
         }
 
         if (heapLimit <= heapBase)
         {
-            heapLimit = kDefaultGuestHeapEnd;
+            heapLimit = heapEnd;
         }
 
         if (runtime)

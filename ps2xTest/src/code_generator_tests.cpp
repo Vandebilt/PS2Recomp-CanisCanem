@@ -2,6 +2,7 @@
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
+#include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/types.h"
 #include <filesystem>
 #include <fstream>
@@ -992,6 +993,38 @@ void register_code_generator_tests()
             t.IsTrue(mtc0Code.find("Unhandled COP0") == std::string::npos, "MTC0 should not hit unhandled COP0 path");
         });
 
+        tc.Run("COP0 Count reads and writes go through the runtime's EE cycle counter", [](TestCase &t) {
+            // Nothing advances ctx->cop0_count, so a plain field read froze every Count based game clock
+            // (Rockstar's CTimer reports a time step of zero forever). Count belongs to the whole CPU, so it
+            // is read from the runtime's EE clock instead of a per-thread context field.
+            CodeGenerator gen({}, {});
+
+            Instruction mfc0{};
+            mfc0.opcode = OPCODE_COP0;
+            mfc0.rs = COP0_MF;
+            mfc0.rt = 2;
+            mfc0.rd = COP0_REG_COUNT;
+
+            const std::string mfc0Code = gen.translateInstruction(mfc0);
+            t.IsTrue(mfc0Code.find("SET_GPR_S32(ctx, 2") != std::string::npos, "MFC0 Count should write to rt");
+            t.IsTrue(mfc0Code.find("runtime->readEeCount()") != std::string::npos,
+                     "MFC0 Count should read the runtime's EE cycle counter but got: " + mfc0Code);
+            t.IsTrue(mfc0Code.find("ctx->cop0_count") == std::string::npos,
+                     "MFC0 Count must not read the per-context field that never advances");
+
+            Instruction mtc0{};
+            mtc0.opcode = OPCODE_COP0;
+            mtc0.rs = COP0_MT;
+            mtc0.rt = 3;
+            mtc0.rd = COP0_REG_COUNT;
+
+            const std::string mtc0Code = gen.translateInstruction(mtc0);
+            t.IsTrue(mtc0Code.find("runtime->writeEeCount(GPR_U32(ctx, 3))") != std::string::npos,
+                     "MTC0 Count should reprogram the runtime's EE cycle counter but got: " + mtc0Code);
+            t.IsTrue(mtc0Code.find("ctx->cop0_count") == std::string::npos,
+                     "MTC0 Count must not write the per-context field");
+        });
+
         tc.Run("FCR access uses CFC1/CTC1", [](TestCase &t) {
             CodeGenerator gen({}, {});
 
@@ -1355,6 +1388,50 @@ void register_code_generator_tests()
             t.IsTrue(out.find("ctx->vu0_vf[7]") != std::string::npos, "S1 ft should come from rt");
             t.IsTrue(out.find("ctx->vu0_vf[3]") != std::string::npos, "S1 fd should come from sa");
             t.IsTrue(out.find("ctx->vu0_vf[27]") == std::string::npos, "S1 must not use rs(format) as register index");
+        });
+
+        tc.Run("VU0 macro ops writing vf0 leave vf0 constant (0,0,0,1) like hardware", [](TestCase &t) {
+            const std::string restore = "ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f)";
+            CodeGenerator gen({}, {});
+
+            Instruction vsub{};
+            vsub.opcode = OPCODE_COP2;
+            vsub.rs = COP2_CO | 0x7; // xyz
+            vsub.rt = 2;
+            vsub.rd = 4;
+            vsub.sa = 0; // fd = vf0
+            vsub.function = VU0_S1_VSUB;
+            vsub.vectorInfo.vectorField = 0x7;
+            std::string out = gen.translateInstruction(vsub);
+            t.IsTrue(out.find("ctx->vu0_vf[0] = ") != std::string::npos, "vsub with fd=vf0 still evaluates its operation");
+            t.IsTrue(out.rfind("ctx->vu0_vf[0] = ") == out.rfind(restore), "vf0 must be restored after a macro op that targets it");
+
+            Instruction qmtc2{};
+            qmtc2.opcode = OPCODE_COP2;
+            qmtc2.rs = COP2_QMTC2;
+            qmtc2.rt = 5;
+            qmtc2.rd = 0; // vf0
+            out = gen.translateInstruction(qmtc2);
+            t.IsTrue(out.rfind("ctx->vu0_vf[0] = ") == out.rfind(restore), "qmtc2 to vf0 must not change vf0");
+
+            Instruction lqc2{};
+            lqc2.opcode = OPCODE_LQC2;
+            lqc2.rs = 4;
+            lqc2.rt = 0; // vf0
+            lqc2.simmediate = 0x10;
+            out = gen.translateInstruction(lqc2);
+            t.IsTrue(out.find("ctx->vu0_vf[0] = _mm_castsi128_ps") == std::string::npos, "lqc2 into vf0 must not load into vf0");
+
+            Instruction vadd{};
+            vadd.opcode = OPCODE_COP2;
+            vadd.rs = COP2_CO | 0xF;
+            vadd.rt = 7;
+            vadd.rd = 11;
+            vadd.sa = 3;
+            vadd.function = VU0_S1_VADD;
+            vadd.vectorInfo.vectorField = 0xF;
+            out = gen.translateInstruction(vadd);
+            t.IsTrue(out.find(restore) == std::string::npos, "ops that do not write vf0 must not carry a restore");
         });
 
         tc.Run("VU0 S1 q/i forms keep mask and use sa as destination", [](TestCase &t) {
@@ -2182,33 +2259,61 @@ void register_code_generator_tests()
                      "jalr fallback should not dispatch directly to tail-jump delay slot");
         });
 
-        tc.Run("VU random helpers emit line comments on separate lines", [](TestCase &t) {
+        tc.Run("VU0 random instructions follow the hardware R register", [](TestCase &t) {
             CodeGenerator gen({}, {});
+            const R5900Decoder decoder;
+            const auto translate = [&](uint32_t raw) {
+                std::string code = gen.translateInstruction(decoder.decodeInstruction(0x100000, raw, false));
+                printGeneratedCode("VU0 random instruction", code);
+                return code;
+            };
+            const auto contains = [](const std::string &code, const std::string &text) {
+                return code.find(text) != std::string::npos;
+            };
+            const auto writesR = [&](const std::string &code, int reg, const std::string &mask) {
+                const std::string vf = "ctx->vu0_vf[" + std::to_string(reg) + "]";
+                return contains(code, vf + " = _mm_blendv_ps(" + vf + ", ") && contains(code, "ctx->vu0_r") &&
+                       contains(code, "_mm_set_epi32(" + mask + ")");
+            };
 
-            Instruction inst{};
-            inst.rd = 7;
-            inst.vectorInfo.fsf = 2;
+            // R is 1.0 plus a 23-bit LFSR, as in the VU interpreter (ps2_vu1_lower.cpp).
+            const std::string next = translate(0x4B01043Cu); // vrnext.x $vf1, R
+            t.IsTrue(contains(next, "(r >> 4) & 1u") && contains(next, "(r >> 22) & 1u"),
+                     "VRNEXT should advance R with the hardware LFSR taps");
+            t.IsTrue(contains(next, "(((r << 1) ^ x ^ y) & 0x007FFFFFu) | 0x3F800000u"),
+                     "VRNEXT should keep R as a float in [1, 2)");
+            t.IsTrue(writesR(next, 1, "0, 0, 0, -1"), "VRNEXT should write the new R into the selected components");
 
-            std::string vrnext = gen.translateVU_VRNEXT(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRNEXT", vrnext);
-            t.IsTrue(vrnext.find("// Simple LFSR-based random number generation (PS2-like behavior)\n"
-                                 "    uint32_t feedback") != std::string::npos,
-                     "VRNEXT should place the generated line comment on its own line");
+            const std::string discarded = translate(0x4B00043Cu); // vrnext.x $vf0, R
+            t.IsTrue(contains(discarded, "ctx->vu0_r =") && !contains(discarded, "ctx->vu0_vf[0] ="),
+                     "VRNEXT into VF0 should advance R and leave VF0 alone");
 
-            std::string vrinit = gen.translateVU_VRINIT(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRINIT", vrinit);
-            t.IsTrue(vrinit.find("// PS2 uses a specific LFSR initialization pattern\n"
-                                 "    if (seed == 0) seed = 1;") != std::string::npos,
-                     "VRINIT should place the generated line comment on its own line");
+            const std::string get = translate(0x4BE3043Du); // vrget.xyzw $vf3, R
+            t.IsTrue(writesR(get, 3, "-1, -1, -1, -1"), "VRGET should copy R into the selected components");
+            t.IsTrue(!contains(translate(0x4BE0043Du), "ctx->vu0_vf[0] ="), // vrget.xyzw $vf0, R
+                     "VRGET into VF0 should leave VF0 alone");
 
-            std::string vrxor = gen.translateVU_VRXOR(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRXOR", vrxor);
-            t.IsTrue(vrxor.find("// XOR the current random value with the data from the VU vector register\n"
-                                "    __m128i xored") != std::string::npos,
-                     "VRXOR should keep the XOR comment on its own line");
-            t.IsTrue(vrxor.find("// Apply a simple mixing function similar to PS2's LFSR\n"
-                                "    __m128i mixed") != std::string::npos,
-                     "VRXOR should keep the LFSR comment on its own line");
+            const std::string init = translate(0x4A20143Eu); // vrinit R, $vf2y
+            t.IsTrue(contains(init, "_mm_extract_epi32(_mm_castps_si128(ctx->vu0_vf[2]), 1)") &&
+                         contains(init, "0x3F800000u | (bits & 0x007FFFFFu)"),
+                     "VRINIT should seed R from the selected component");
+
+            const std::string mix = translate(0x4A60243Fu); // vrxor R, $vf4w
+            t.IsTrue(contains(mix, "_mm_extract_epi32(_mm_castps_si128(ctx->vu0_vf[4]), 3)") &&
+                         contains(mix, "0x3F800000u | ((r ^ bits) & 0x007FFFFFu)"),
+                     "VRXOR should mix the selected component into R");
+
+            // A line comment must never swallow generated code.
+            for (const std::string &code : {next, discarded, get, init, mix})
+            {
+                std::istringstream lines(code);
+                for (std::string line; std::getline(lines, line);)
+                {
+                    const size_t comment = line.find("//");
+                    t.IsTrue(comment == std::string::npos || line.find_first_not_of(' ') == comment,
+                             "line comments should be on their own line");
+                }
+            }
         });
 
         tc.Run("resolveStubTarget allows leading underscore alias", [](TestCase &t) {

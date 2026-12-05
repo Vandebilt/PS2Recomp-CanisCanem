@@ -13,6 +13,7 @@
 #include "emulator/services/iop_rpc.h"
 #include "ps2x/iop/iop_host.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <chrono>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -69,8 +71,33 @@ namespace
             return kind == HostPathKind::CdRoot ? root.string() : std::string{};
         }
 
+        uint64_t openHostFile(std::string_view path) override
+        {
+            auto stream = std::make_unique<std::ifstream>(std::string(path), std::ios::binary);
+            if (!*stream)
+                return 0u;
+            files.push_back(std::move(stream));
+            return files.size();
+        }
+
+        bool readHostFile(uint64_t handle, uint64_t offset, void *destination, size_t size, size_t &bytesRead) override
+        {
+            bytesRead = 0u;
+            if (handle == 0u || handle > files.size())
+                return false;
+            std::ifstream &stream = *files[handle - 1u];
+            stream.clear();
+            stream.seekg(static_cast<std::streamoff>(offset));
+            stream.read(static_cast<char *>(destination), static_cast<std::streamsize>(size));
+            bytesRead = static_cast<size_t>(stream.gcount());
+            return true;
+        }
+
+        void closeHostFile(uint64_t) override {}
+
     private:
         std::filesystem::path root;
+        std::vector<std::unique_ptr<std::ifstream>> files;
     };
 
     class RecordingExecutor final : public IopGuestExecutor
@@ -199,13 +226,49 @@ namespace
                 return false;
         }
         std::tm local{};
+#ifdef _WIN32
+        localtime_s(&local, &before);
+#else
         localtime_r(&before, &local);
+#endif
         return expect(clock[0] == 0u, "the clock status byte should report success") &&
                expect(fromBcd(clock[1]) < 60 && fromBcd(clock[2]) < 60 && fromBcd(clock[3]) < 24,
                       "time of day should be in range") &&
                expect(fromBcd(clock[6]) >= 1 && fromBcd(clock[6]) <= 12 && fromBcd(clock[5]) >= 1 && fromBcd(clock[5]) <= 31,
                       "date should be in range") &&
                expect(fromBcd(clock[7]) == (local.tm_year + 1900) % 100, "the year should be the host's");
+    }
+
+    // Streaming drivers poll sceCdTrayReq(CD_TRAY_CHECK, &count) to notice disc changes. An unanswered call
+    // leaves the count out-parameter as stack garbage, so every poll looks like a swapped disc.
+    bool testCdvdTrayRequest()
+    {
+        NullHost host;
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        IopCdvd cdvd(host, memory, kernel);
+        cdvd.reset();
+
+        constexpr uint32_t trayCount = 0x2000u;
+        memory.write32(trayCount, 0xA5A5A5A5u);
+        IopCpuState cpu{};
+        cpu.gpr[4] = 2u; // CD_TRAY_CHECK
+        cpu.gpr[5] = trayCount;
+        if (!expect(cdvd.dispatchImport(14u, cpu), "cdvdman:14 (sceCdTrayReq) was not handled") ||
+            !expect(cpu.gpr[2] == 1u, "sceCdTrayReq(CD_TRAY_CHECK) should succeed") ||
+            !expect(memory.read32(trayCount) == 0u, "sceCdTrayReq(CD_TRAY_CHECK) should report no tray openings"))
+            return false;
+
+        for (uint32_t mode = 0u; mode < 2u; ++mode) // CD_TRAY_OPEN / CD_TRAY_CLOSE are accepted
+        {
+            cpu.gpr[4] = mode;
+            cpu.gpr[5] = 0u;
+            if (!expect(cdvd.dispatchImport(14u, cpu), "sceCdTrayReq open/close was not handled") ||
+                !expect(cpu.gpr[2] == 1u, "sceCdTrayReq open/close should be accepted"))
+                return false;
+        }
+        return true;
     }
 
     bool testCdvdSpecialControl()
@@ -316,6 +379,91 @@ namespace
             expect(memory.readString(resultAddress + 8u, 16u) == "OPENING.PSS",
                    "sceCdSearchFile returned the wrong file name");
 
+        std::filesystem::remove_all(root, error);
+        return passed;
+    }
+
+    // A mastered disc keeps going after its last file. Streaming readers that fetch whole blocks (Bully's CDSTREAM.IRX
+    // reads 16 KB at a time) overshoot the end of the last file, so a read that starts inside the volume and runs past
+    // its end must still succeed on the synthesized disc, with zeros where the data stops.
+    bool testCdvdReadPastVolumeEnd()
+    {
+        const auto suffix = std::to_string(
+            static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() / ("ps2x-iop-cdvd-tail-" + suffix);
+        std::error_code error;
+        std::filesystem::create_directories(root, error);
+        if (!expect(!error, "could not create the temporary CD root"))
+            return false;
+        // Long enough that the synthesized volume is larger than the 32 sectors it is clamped to at the least; the last
+        // of the 40 sectors is only partly filled.
+        constexpr uint32_t fileSectors = 40u;
+        constexpr uint32_t fileBytes = fileSectors * 2048u - 1100u;
+        {
+            std::ofstream data(root / "DATA.BIN", std::ios::binary);
+            const std::string content(fileBytes, '\x5A');
+            data.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+
+        bool passed = false;
+        {
+            CdRootHost host(root);
+            IopMemory memory;
+            IopKernel kernel(memory);
+            kernel.reset();
+            IopCdvd cdvd(host, memory, kernel);
+            cdvd.reset();
+
+            constexpr uint32_t resultAddress = 0x2400u;
+            constexpr uint32_t pathAddress = 0x2480u;
+            constexpr uint32_t destination = 0x10000u;
+            const char path[] = "cdrom0:\\DATA.BIN;1";
+            (void)memory.writeRam(pathAddress, path, sizeof(path));
+
+            IopCpuState cpu{};
+            cpu.gpr[4] = resultAddress;
+            cpu.gpr[5] = pathAddress;
+            if (expect(cdvd.dispatchImport(10u, cpu) && cpu.gpr[2] == 1u, "sceCdSearchFile did not find DATA.BIN"))
+            {
+                const uint32_t lsn = memory.read32(resultAddress);
+                const uint32_t lastSector = lsn + fileSectors - 1u;
+                constexpr uint32_t sectors = 8u; // one 16 KB block from the file's last sector: 7 sectors lie past the end
+                const std::vector<uint8_t> garbage(sectors * 2048u, 0xEEu);
+                (void)memory.writeRam(destination, garbage.data(), garbage.size());
+
+                cpu = {};
+                cpu.gpr[4] = lastSector;
+                cpu.gpr[5] = sectors;
+                cpu.gpr[6] = destination;
+                const bool handled = cdvd.dispatchImport(6u, cpu);
+                const uint32_t readResult = cpu.gpr[2];
+                cpu = {};
+                const bool errorHandled = cdvd.dispatchImport(8u, cpu);
+                const uint32_t cdError = cpu.gpr[2];
+
+                std::vector<uint8_t> block(sectors * 2048u, 0xEEu);
+                (void)memory.readRam(destination, block.data(), block.size());
+                constexpr uint32_t tailBytes = fileBytes - (fileSectors - 1u) * 2048u; // file bytes in the last sector
+                const bool dataIntact = std::all_of(block.begin(), block.begin() + tailBytes, [](uint8_t v) { return v == 0x5Au; });
+                const bool tailZero = std::all_of(block.begin() + tailBytes, block.end(), [](uint8_t v) { return v == 0u; });
+
+                // Far past the end there is no disc any more: that read must still fail with a read error.
+                cpu = {};
+                cpu.gpr[4] = lsn + fileSectors + 100000u;
+                cpu.gpr[5] = 1u;
+                cpu.gpr[6] = destination;
+                const bool farHandled = cdvd.dispatchImport(6u, cpu);
+                const uint32_t farResult = cpu.gpr[2];
+
+                passed = expect(handled && errorHandled && farHandled, "sceCdRead/sceCdGetError were not handled") &&
+                         expect(readResult == 1u, "a read running past the end of the volume must succeed") &&
+                         expect(cdError == 0u, "a read running past the end of the volume must not set a read error") &&
+                         expect(dataIntact, "the file bytes of the last sector were not read back") &&
+                         expect(tailZero, "sectors past the end of the volume must read as zeros") &&
+                         expect(farResult == 0u, "a read far beyond the end of the disc must still fail");
+            }
+        }
         std::filesystem::remove_all(root, error);
         return passed;
     }
@@ -636,6 +784,45 @@ namespace
                       "sceSifGetOtherData should fail on an unreadable EE source");
     }
 
+    bool testSifBindRpcConnectsToAnEeServer()
+    {
+        // Rockstar's AUDVAG binds to two servers the game registers and retries until it connects.
+        class EeServerHost final : public NullHost
+        {
+        public:
+            bool findEeRpcServer(uint32_t sid, EeRpcServer &server) const override
+            {
+                if (sid != 0xABBAu)
+                    return false;
+                server = {0x00123400u, 0x00125000u, 0x00126000u};
+                return true;
+            }
+        };
+
+        EeServerHost host;
+        IopMemory memory;
+        IopKernel kernel(memory);
+        IopRpcBridge rpc(host, memory, kernel);
+        constexpr uint32_t client = 0x4000u;
+        memory.write32(client + 0x24u, 0xFFFFFFFFu); // a stale server pointer
+
+        IopCpuState cpu{};
+        cpu.gpr[4] = client;
+        cpu.gpr[5] = 0xABBAu;
+        cpu.gpr[2] = 0xFFFFu;
+        if (!expect(rpc.dispatchSifCmdImport(15u, cpu), "sceSifBindRpc was not handled") ||
+            !expect(cpu.gpr[2] == 0u, "sceSifBindRpc should succeed") ||
+            !expect(memory.read32(client + 0x24u) == 0x00123400u, "the client should point at the EE server") ||
+            !expect(memory.read32(client + 0x14u) == 0x00125000u && memory.read32(client + 0x18u) == 0x00126000u,
+                    "the client should learn the server's buffers"))
+            return false;
+
+        cpu.gpr[5] = 0xADDAu; // not registered yet
+        return expect(rpc.dispatchSifCmdImport(15u, cpu), "sceSifBindRpc was not handled") &&
+               expect(cpu.gpr[2] == 0u, "binding before the server exists still succeeds") &&
+               expect(memory.read32(client + 0x24u) == 0u, "an unregistered server must leave the client unbound");
+    }
+
     // mc2_s1 copies card specs with back-to-back lwl/lwr; the second must merge into the first's pending load.
     bool testUnalignedLoadPair()
     {
@@ -873,12 +1060,14 @@ namespace
 
 int main()
 {
-    if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdSearchFile() ||
+    if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdTrayRequest() ||
+        !testCdvdSearchFile() || !testCdvdReadPastVolumeEnd() ||
         !testTimrmanPeriodicCallback() || !testSio2MemoryCard() || !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
-        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
+        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters() ||
+        !testSifBindRpcConnectsToAnEeServer())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;

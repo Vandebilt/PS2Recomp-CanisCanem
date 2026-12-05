@@ -3,6 +3,7 @@
 #include "ps2x/iop/iop_host.h"
 #include "ps2x/iop/iop_types.h"
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -28,10 +29,14 @@ namespace ps2x::iop
         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result = nullptr);
         // Returns the id of the physical IRX whose image contains the IOP address, or -1.
         [[nodiscard]] int32_t findModuleByAddress(uint32_t iopAddress) const noexcept;
+        // The sector the emulated drive reads a CD-root file from; EE-side file searches report it.
+        [[nodiscard]] bool findDiscSector(const std::filesystem::path &hostFile, uint32_t &sector);
         void runEeCycles(uint64_t eeCycles) noexcept;
 
         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
+        // True only when an IRX running in the emulator registered the SID; an HLE route alone does not count.
+        [[nodiscard]] bool hasEmulatedRpcServer(uint32_t sid) const noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
         void onSifTransfer(const SifTransfer &transfer);
 

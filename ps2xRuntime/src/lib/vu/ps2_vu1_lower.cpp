@@ -69,6 +69,8 @@ namespace
 // ============================================================================
 // Lower instructions
 // ============================================================================
+// Lower instructions other than the common ones that execLowerHot (ps2_vu1_detail.h) executes: the pair loop
+// tries that function first and only calls this one when it returned false.
 void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr)
 {
     (void)upperInstr;
@@ -81,38 +83,6 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
     // The lower instruction encoding uses bits 31:25 for the primary opcode
     switch (opHi)
     {
-    case 0x00: // LQ (Load Quadword from VU data memory)
-    {
-        uint8_t it = FT(instr);  // VF destination
-        uint8_t is = VIS(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-        {
-            float tmp[4];
-            std::memcpy(tmp, vuData + addr, 16);
-            applyDest(m_state.vf[it], tmp, dest);
-        }
-        return;
-    }
-    case 0x01: // SQ (Store Quadword to VU data memory)
-    {
-        uint8_t is = FS(instr);  // VF source
-        uint8_t it = VIT(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[it] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-        {
-            uint32_t words[4]{};
-            std::memcpy(words, m_state.vf[is], sizeof(words));
-            queueStore(addr, words, dest);
-        }
-        return;
-    }
     case 0x04: // ILW (Integer Load Word from VU data memory)
     {
         uint8_t it = VIT(instr); // VI destination
@@ -151,33 +121,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         {
             const uint32_t val = static_cast<uint32_t>(static_cast<uint16_t>(m_state.vi[it] & 0xFFFF));
             const uint32_t words[4] = {val, val, val, val};
-            queueStore(addr, words, dest);
+            vuStoreMasked(vuData + addr, words, dest);
         }
-        return;
-    }
-    case 0x08: // IADDIU
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = (int16_t)(instr & 0x7FF) | ((instr >> 10) & 0x7800);
-        if (it != 0)
-            m_state.vi[it] = (int16_t)(m_state.vi[is] + imm);
-        return;
-    }
-    case 0x09: // ISUBIU
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = (int16_t)(instr & 0x7FF) | ((instr >> 10) & 0x7800);
-        if (it != 0)
-            m_state.vi[it] = (int16_t)(m_state.vi[is] - imm);
-        return;
-    }
-    case 0x10: // FCEQ
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip & 0xFFFFFF) == imm24) ? 1 : 0;
         return;
     }
     case 0x11: // FCSET
@@ -185,88 +130,10 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         queueFcset(instr & 0xFFFFFFu);
         return;
     }
-    case 0x12: // FCAND
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip & imm24) != 0) ? 1 : 0;
-        return;
-    }
-    case 0x13: // FCOR
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip | imm24) == 0xFFFFFF) ? 1 : 0;
-        return;
-    }
-    case 0x14: // FSEQ
-    {
-        const uint8_t it = VIT(instr);
-        const uint16_t imm12 = static_cast<uint16_t>((((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu));
-        if (it != 0)
-            m_state.vi[it] = ((m_state.status & 0xFFFu) == imm12) ? 1 : 0;
-        return;
-    }
     case 0x15: // FSSET
     {
         const uint16_t imm12 = static_cast<uint16_t>((((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu));
         queueFsset(imm12);
-        return;
-    }
-    case 0x16: // FSAND
-    {
-        const uint8_t it = VIT(instr);
-        const uint16_t imm12 = static_cast<uint16_t>((((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu));
-        if (it != 0)
-            m_state.vi[it] = static_cast<int32_t>((m_state.status & 0xFFFu) & imm12);
-        return;
-    }
-    case 0x17: // FSOR
-    {
-        const uint8_t it = VIT(instr);
-        const uint16_t imm12 = static_cast<uint16_t>((((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu));
-        if (it != 0)
-            m_state.vi[it] = static_cast<int32_t>((m_state.status & 0xFFFu) | imm12);
-        return;
-    }
-    case 0x18: // FMEQ
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        if (it != 0)
-            m_state.vi[it] = ((m_state.mac & 0xFFFF) == (uint32_t)(uint16_t)m_state.vi[is]) ? 1 : 0;
-        return;
-    }
-    case 0x1A: // FMAND
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        if (it != 0)
-            m_state.vi[it] = (int32_t)(m_state.mac & (uint32_t)(uint16_t)m_state.vi[is]);
-        return;
-    }
-    case 0x1B: // FMOR
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        if (it != 0)
-            m_state.vi[it] = (int32_t)(m_state.mac | (uint32_t)(uint16_t)m_state.vi[is]);
-        return;
-    }
-    case 0x1C: // FCGET
-    {
-        const uint8_t it = VIT(instr);
-        if (it != 0)
-            m_state.vi[it] = static_cast<int32_t>(m_state.clip & 0x0FFFu);
-        return;
-    }
-    case 0x20: // B (unconditional branch)
-    {
-        int16_t imm = IMM11(instr);
-        uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
         return;
     }
     case 0x21: // BAL (Branch and link)
@@ -302,87 +169,6 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         m_state.branchDelay = 1;
         return;
     }
-    case 0x28: // IBEQ
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) == (int16_t)readBranchVi(it))
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return;
-    }
-    case 0x29: // IBNE
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) != (int16_t)readBranchVi(it))
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return;
-    }
-    case 0x2C: // IBLTZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) < 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return;
-    }
-    case 0x2D: // IBGTZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) > 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return;
-    }
-    case 0x2E: // IBLEZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) <= 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return;
-    }
-    case 0x2F: // IBGEZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) >= 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return;
-    }
-
     case 0x40: // Lower1 / lower special. Bit31 set; low 6 bits select integer or special op.
     {
         const uint8_t funct = instr & 0x3Fu;
@@ -395,30 +181,6 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
 
         switch (funct)
         {
-        case 0x30: // IADD
-            if (viD != 0)
-                m_state.vi[viD] = (int16_t)(m_state.vi[viS] + m_state.vi[viT]);
-            return;
-        case 0x31: // ISUB
-            if (viD != 0)
-                m_state.vi[viD] = (int16_t)(m_state.vi[viS] - m_state.vi[viT]);
-            return;
-        case 0x32: // IADDI
-        {
-            int16_t imm5 = (int16_t)((int32_t)((instr >> 6) & 0x1F) << 27 >> 27);
-            if (viT != 0)
-                m_state.vi[viT] = (int16_t)(m_state.vi[viS] + imm5);
-            return;
-        }
-        case 0x34: // IAND
-            if (viD != 0)
-                m_state.vi[viD] = m_state.vi[viS] & m_state.vi[viT];
-            return;
-        case 0x35: // IOR
-            if (viD != 0)
-                m_state.vi[viD] = m_state.vi[viS] | m_state.vi[viT];
-            return;
-
         case 0x3C:
         case 0x3D:
         case 0x3E:
@@ -427,75 +189,6 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             const uint8_t funct2 = (uint8_t)((instr & 0x3u) | ((instr >> 4) & 0x7Cu));
             switch (funct2)
             {
-            case 0x30: // MOVE
-            {
-                float tmp[4];
-                std::memcpy(tmp, m_state.vf[vfS], 16);
-                applyDest(m_state.vf[vfT], tmp, dest);
-                return;
-            }
-            case 0x31: // MR32 (rotate right by 32 bits = shift xyzw -> yzwx)
-            {
-                float tmp[4] = {m_state.vf[vfS][1], m_state.vf[vfS][2], m_state.vf[vfS][3], m_state.vf[vfS][0]};
-                applyDest(m_state.vf[vfT], tmp, dest);
-                return;
-            }
-            case 0x34: // LQI (Load Quadword, post-increment)
-            {
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                {
-                    float tmp[4];
-                    std::memcpy(tmp, vuData + addr, 16);
-                    applyDest(m_state.vf[vfT], tmp, dest);
-                }
-                if (viS != 0)
-                    m_state.vi[viS] = (int16_t)(m_state.vi[viS] + 1);
-                return;
-            }
-            case 0x35: // SQI (Store Quadword, post-increment)
-            {
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viT]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                {
-                    uint32_t words[4]{};
-                    std::memcpy(words, m_state.vf[vfS], sizeof(words));
-                    queueStore(addr, words, dest);
-                }
-                if (viT != 0)
-                    m_state.vi[viT] = (int16_t)(m_state.vi[viT] + 1);
-                return;
-            }
-            case 0x36: // LQD (Load Quadword, pre-decrement)
-            {
-                if (viS != 0)
-                    m_state.vi[viS] = (int16_t)(m_state.vi[viS] - 1);
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                {
-                    float tmp[4];
-                    std::memcpy(tmp, vuData + addr, 16);
-                    applyDest(m_state.vf[vfT], tmp, dest);
-                }
-                return;
-            }
-            case 0x37: // SQD (Store Quadword, pre-decrement)
-            {
-                if (viT != 0)
-                    m_state.vi[viT] = (int16_t)(m_state.vi[viT] - 1);
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viT]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                {
-                    uint32_t words[4]{};
-                    std::memcpy(words, m_state.vf[vfS], sizeof(words));
-                    queueStore(addr, words, dest);
-                }
-                return;
-            }
             case 0x38: // DIV
             {
                 int fsf = (instr >> 21) & 0x3;
@@ -606,7 +299,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                     const uint32_t val =
                         static_cast<uint32_t>(static_cast<uint16_t>(m_state.vi[viT] & 0xFFFF));
                     const uint32_t words[4] = {val, val, val, val};
-                    queueStore(addr, words, dest);
+                    vuStoreMasked(vuData + addr, words, dest);
                 }
                 return;
             }

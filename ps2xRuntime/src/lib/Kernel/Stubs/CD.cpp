@@ -2,6 +2,7 @@
 #include "CD.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "../../ps2_iop_transport.h"
 
 namespace ps2_stubs
 {
@@ -616,7 +617,9 @@ namespace ps2_stubs
         }
 
         CdFileEntry entry;
-        bool found = registerCdFile(path, entry);
+        bool found = registerCdFile(path, entry,
+                                    [runtime](const std::filesystem::path &hostFile, uint32_t &sector)
+                                    { return PS2IopTransport::findDiscSector(runtime, hostFile, sector); });
         CdFileEntry resolvedEntry = entry;
         std::string resolvedPath;
 

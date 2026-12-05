@@ -8,9 +8,11 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
+#include "LargeStackThread.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
+#include "Kernel/GuestSwitch.h"
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
@@ -94,7 +96,13 @@ namespace
     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
-    constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
+    // Where the heap ends until SetupHeap learns where the main thread stack begins.
+    constexpr uint32_t kGuestHeapDefaultLimit = 0x01F00000u;
+    constexpr uint32_t kGuestHeapHardLimit = PS2_RAM_SIZE;
+    // Callback stacks sit below 1 MB, which the PS2 reserves for its kernel, so games can use all
+    // memory up to their stack. The runtime's other guest pools are in Kernel/Syscalls/Helpers/State.h.
+    constexpr uint32_t kAsyncCallbackStackFloor = 0x000B4000u;
+    constexpr uint32_t kAsyncCallbackStackTop = 0x00100000u;
 
     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
     constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
@@ -579,11 +587,11 @@ PS2Runtime::PS2Runtime()
     m_guestHeapBlocks.clear();
     m_guestHeapBase = kGuestHeapDefaultBase;
     m_guestHeapEnd = kGuestHeapDefaultBase;
-    m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    m_guestHeapLimit = std::min(kGuestHeapDefaultLimit, PS2_RAM_SIZE);
     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
     m_guestHeapConfigured = false;
-    m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-    m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    m_asyncCallbackStackFloor = kAsyncCallbackStackFloor;
+    m_asyncCallbackStackTop = kAsyncCallbackStackTop;
 }
 
 void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
@@ -815,7 +823,9 @@ bool PS2Runtime::initialize(const char *title)
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+        // ALWAYS_RUN: raylib otherwise parks PollInputEvents in glfwWaitEvents while the window is minimized, which
+        // freezes this host loop (logging, presentation and the orderly shutdown) until the window is restored.
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_ALWAYS_RUN);
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -1046,18 +1056,17 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         std::lock_guard<std::mutex> lock(m_guestHeapMutex);
         if (!m_guestHeapConfigured)
         {
-            const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-            m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
+            const uint32_t defaultLimit = std::min(kGuestHeapDefaultLimit, PS2_RAM_SIZE);
+            m_guestHeapSuggestedBase = std::min(suggestedHeapBase, defaultLimit);
             m_guestHeapBase = m_guestHeapSuggestedBase;
             m_guestHeapEnd = m_guestHeapSuggestedBase;
-            m_guestHeapLimit = hardLimit;
+            m_guestHeapLimit = defaultLimit;
         }
     }
     {
         std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
-        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-        m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
-        m_asyncCallbackStackTop = PS2_RAM_SIZE;
+        m_asyncCallbackStackFloor = kAsyncCallbackStackFloor;
+        m_asyncCallbackStackTop = kAsyncCallbackStackTop;
     }
 
     LoadedModule module;
@@ -1431,6 +1440,30 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
+namespace
+{
+    // Number of times an EE checkpoint has asked this host thread's guest call stack to unwind.
+    // A checkpoint makes every generated frame return at once and leaves $pc at the address the
+    // scheduler must resume from. For a call deferred before the callee started (self recursion,
+    // an indirect call to the same address) or a loop whose head is the function entry, that
+    // address is the callee's own entry, so $pc alone cannot tell "returned" from "unwound".
+    thread_local uint64_t t_guestUnwindRequests = 0u;
+
+    // The guest syscall stubs are `addiu $v1, $zero, n; syscall; jr $ra; nop`. True when the word at pcAfterSyscall is that
+    // `jr $ra` and the delay slot is a nop, so the stub does nothing but return once the kernel call is over.
+    bool syscallReturnsDirectly(const uint8_t *rdram, uint32_t pcAfterSyscall)
+    {
+        constexpr uint32_t kJrRa = 0x03E00008u;
+        if (rdram == nullptr || (pcAfterSyscall & 3u) != 0u || (pcAfterSyscall & 0x5FFFFFFFu) >= PS2_RAM_SIZE - 8u)
+        {
+            return false;
+        }
+        uint32_t words[2];
+        std::memcpy(words, rdram + (pcAfterSyscall & 0x01FFFFFCu), sizeof(words));
+        return words[0] == kJrRa && words[1] == 0u;
+    }
+}
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -1445,8 +1478,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // Every inter-function transfer is also a deterministic EE safe point.
     // Backward edges inside generated functions use eeCheckpointDue(), while
     // this charge bounds straight-line call chains that have no local loop.
-    if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
+    if (m_eeScheduler && !m_eeScheduler->tryQuickCheckpoint(EeScheduler::kGuestDispatchCycles) &&
+        m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
     {
+        ++t_guestUnwindRequests;
         return false;
     }
 
@@ -1485,14 +1520,30 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
     const uint32_t entryPc = ctx->pc;
+    const uint64_t unwindRequestsBefore = t_guestUnwindRequests;
     targetFn(rdram, ctx, this);
+
+    if (ee_switch::t_deferred)
+    {
+        // A kernel call in the callee switched threads and let its stub return instead of throwing (see GuestSwitch.h).
+        // $pc is the stub's return address, the point the thread resumes at: unwind the calling frames with returns,
+        // as a checkpoint does, and leave it to the scheduler to run the next thread.
+        ee_switch::t_deferred = false;
+        ++t_guestUnwindRequests;
+        return false;
+    }
 
     if (isStopRequested() || ctx->pc == 0u)
     {
         return false;
     }
 
-    if (ctx->pc == entryPc)
+    // A callee that leaves $pc untouched is a host function that does not track guest control flow:
+    // treat it as returned. A callee that a checkpoint unwound has not returned even when $pc equals
+    // its own entry; the scheduler must resume it there, with the frame it already built, instead of
+    // the caller continuing past a call that never finished.
+    const bool calleeUnwound = t_guestUnwindRequests != unwindRequestsBefore;
+    if (ctx->pc == entryPc && !calleeUnwound)
     {
         ctx->pc = fallthroughPc;
     }
@@ -1558,6 +1609,9 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
                                    ? encodedSyscallId
                                    : getRegU32(ctx, 3); // $v1 / $3 is the EE kernel syscall number
 
+    // $pc is the address after the syscall instruction (set by the generated code). A kernel call that switches threads
+    // may leave through a plain return instead of an exception when nothing but `jr $ra` follows it.
+    const ee_switch::MayDeferScope deferScope(syscallReturnsDirectly(rdram, ctx->pc));
     if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
     {
         return;
@@ -1717,12 +1771,11 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
 
 uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
 {
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-    if (guestLimit == 0u || guestLimit > hardLimit)
+    if (guestLimit == 0u)
     {
-        return hardLimit;
+        return std::min(kGuestHeapDefaultLimit, PS2_RAM_SIZE);
     }
-    return guestLimit;
+    return std::min({guestLimit, kGuestHeapHardLimit, PS2_RAM_SIZE});
 }
 
 void PS2Runtime::resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit)
@@ -2317,7 +2370,27 @@ void PS2Runtime::postEeEvent(EeEvent event)
 
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
-    return m_eeScheduler->checkpointDue(cycles);
+    // Most checkpoints only move the clocks forward; the scheduler's full path handles everything else.
+    if (m_eeScheduler->tryQuickCheckpoint(cycles))
+    {
+        return false;
+    }
+    if (m_eeScheduler->checkpointDue(cycles))
+    {
+        ++t_guestUnwindRequests;
+        return true;
+    }
+    return false;
+}
+
+uint32_t PS2Runtime::readEeCount() noexcept
+{
+    return static_cast<uint32_t>(m_eeScheduler->eeCycle()) + m_eeCountBias;
+}
+
+void PS2Runtime::writeEeCount(uint32_t value) noexcept
+{
+    m_eeCountBias = value - static_cast<uint32_t>(m_eeScheduler->eeCycle());
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
@@ -2483,7 +2556,10 @@ void PS2Runtime::run()
         }
     }
 
-    std::thread gameThread([&]()
+    // Guest calls nest on the host stack and generated functions have very large frames (Bully peaks near 1 MB), so
+    // the game thread needs far more than the default stack; see LargeStackThread.h.
+    constexpr size_t kGameThreadStackBytes = 128u * 1024u * 1024u;
+    LargeStackThread gameThread(kGameThreadStackBytes, [&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
         try

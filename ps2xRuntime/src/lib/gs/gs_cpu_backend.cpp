@@ -6,6 +6,8 @@
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/ps2_gs_compiler.h"
+#include "runtime/gs/gs_lerp.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
 #include <atomic>
@@ -24,6 +26,11 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
 
 using namespace GSInternal;
 
@@ -87,6 +94,65 @@ namespace
         return counters;
     }
 
+    // Why a primitive had to be drawn alone, with the state behind it, so the common cases can be told apart
+    // (PS2X_GS_STATS only).
+    struct AloneStat
+    {
+        uint64_t count = 0u;
+        double boxPixels = 0.0;
+        std::string sample;
+    };
+
+    std::mutex &aloneMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+    std::map<std::string, AloneStat> &aloneStats()
+    {
+        static std::map<std::string, AloneStat> stats;
+        return stats;
+    }
+
+    void recordAloneStat(uint32_t reason, const GSPrimitiveBatch &batch, uint32_t detail)
+    {
+        const GSDrawState &state = batch.state;
+        const auto &ctx = state.context;
+        const uint32_t test = static_cast<uint32_t>(ctx.test);
+        char key[220];
+        std::snprintf(key, sizeof(key),
+                      "why=%u/%x prim=%u tme=%d abe=%d lin=%d fpsm=%02x zpsm=%02x tpsm=%02x zte=%u ztst=%u zmsk=%d fbmsk=%d",
+                      reason, detail, static_cast<unsigned>(state.prim.type), state.prim.tme ? 1 : 0, state.prim.abe ? 1 : 0,
+                      state.linearFilter ? 1 : 0, static_cast<unsigned>(ctx.frame.psm), static_cast<unsigned>(ctx.zbuf.psm),
+                      static_cast<unsigned>(ctx.tex0.psm), (test >> 16u) & 1u, (test >> 17u) & 3u, ctx.zbuf.zmask ? 1 : 0,
+                      ctx.frame.fbmsk != 0u ? 1 : 0);
+        float minX = batch.vertices[0].x, maxX = minX, minY = batch.vertices[0].y, maxY = minY;
+        for (uint32_t i = 1u; i < batch.vertexCount && i < 3u; ++i)
+        {
+            minX = std::min(minX, batch.vertices[i].x);
+            maxX = std::max(maxX, batch.vertices[i].x);
+            minY = std::min(minY, batch.vertices[i].y);
+            maxY = std::max(maxY, batch.vertices[i].y);
+        }
+        std::lock_guard<std::mutex> lock(aloneMutex());
+        AloneStat &stat = aloneStats()[key];
+        if (stat.count++ == 0u)
+        {
+            char sample[320];
+            std::snprintf(sample, sizeof(sample), "fbp=%u fbw=%u zbp=%u tbp=%u tbw=%u tex=%ux%u box=%.0fx%.0f scis=%ux%u fst=%d clamp=%llx test=%llx alpha=%llx",
+                          static_cast<unsigned>(ctx.frame.fbp), static_cast<unsigned>(ctx.frame.fbw), static_cast<unsigned>(ctx.zbuf.zbp),
+                          static_cast<unsigned>(ctx.tex0.tbp0), static_cast<unsigned>(ctx.tex0.tbw),
+                          static_cast<unsigned>(state.textureWidth), static_cast<unsigned>(state.textureHeight),
+                          static_cast<double>(maxX - minX), static_cast<double>(maxY - minY),
+                          static_cast<unsigned>(ctx.scissor.x1), static_cast<unsigned>(ctx.scissor.y1), state.prim.fst ? 1 : 0,
+                          static_cast<unsigned long long>(ctx.clamp), static_cast<unsigned long long>(ctx.test),
+                          static_cast<unsigned long long>(ctx.alpha));
+            stat.sample = sample;
+        }
+        stat.boxPixels += static_cast<double>(maxX - minX) * static_cast<double>(maxY - minY);
+    }
+
     uint64_t take(std::atomic<uint64_t> &counter)
     {
         return counter.exchange(0u, std::memory_order_relaxed);
@@ -137,6 +203,19 @@ namespace
             times += item;
         }
         std::fprintf(stderr, "[gsstats] gs-thread time%s\n", times.c_str());
+        {
+            std::vector<std::pair<std::string, AloneStat>> rows;
+            {
+                std::lock_guard<std::mutex> lock(aloneMutex());
+                rows.assign(aloneStats().begin(), aloneStats().end());
+                aloneStats().clear();
+            }
+            std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b)
+                      { return a.second.boxPixels > b.second.boxPixels; });
+            for (size_t i = 0; i < rows.size() && i < 6u; ++i)
+                std::fprintf(stderr, "[gsstats] alone %.0f/s %.2f Mpx/s %s | %s\n", rows[i].second.count * perSec,
+                             rows[i].second.boxPixels * perSec * 1e-6, rows[i].first.c_str(), rows[i].second.sample.c_str());
+        }
     }
 
     // Adds wall time to one category while in scope, excluding nested timers so categories sum to the total.
@@ -346,7 +425,7 @@ namespace
         }
     }
 
-    __attribute__((always_inline)) inline bool passesAlphaTest(uint64_t testReg, uint8_t alpha)
+    PS2_GS_FORCE_INLINE bool passesAlphaTest(uint64_t testReg, uint8_t alpha)
     {
         if ((testReg & 0x1u) == 0u)
             return true;
@@ -395,7 +474,7 @@ namespace
     };
 
     // Runs for every pixel; as a call it showed up on its own in raster profiles.
-    __attribute__((always_inline)) inline PixelWriteMask classifyAlphaTest(uint64_t testReg, uint8_t alpha, uint8_t framePsm)
+    PS2_GS_FORCE_INLINE PixelWriteMask classifyAlphaTest(uint64_t testReg, uint8_t alpha, uint8_t framePsm)
     {
         const bool pass = passesAlphaTest(testReg, alpha);
         if (pass)
@@ -516,43 +595,6 @@ namespace
     {
         return psm == GS_PSM_T8 || psm == GS_PSM_T8H;
     }
-
-    uint8_t lerpChannel(uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, float fx, float fy)
-    {
-        const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
-        const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
-        return clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
-    }
-
-    // lerpChannel for all four channels at once. Only for weights in [0, 1], where every intermediate stays
-    // within the channels' range and the vector rounding (fused multiply-adds, then round half away from
-    // zero) gives what the scalar code computes.
-    uint32_t lerpTexels(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
-    {
-#if defined(__ARM_NEON)
-        auto channels = [](uint32_t texel)
-        {
-            const uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(texel));
-            return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes))));
-        };
-        const float32x4_t f00 = channels(c00);
-        const float32x4_t f10 = channels(c10);
-        const float32x4_t f01 = channels(c01);
-        const float32x4_t f11 = channels(c11);
-        const float32x4_t top = vfmaq_n_f32(f00, vsubq_f32(f10, f00), fx);
-        const float32x4_t bottom = vfmaq_n_f32(f01, vsubq_f32(f11, f01), fx);
-        const uint32x4_t rounded = vreinterpretq_u32_s32(vcvtaq_s32_f32(vfmaq_n_f32(top, vsubq_f32(bottom, top), fy)));
-        const uint8x8_t packed = vmovn_u16(vcombine_u16(vmovn_u32(rounded), vdup_n_u16(0)));
-        return vget_lane_u32(vreinterpret_u32_u8(packed), 0);
-#else
-        uint32_t out = 0u;
-        for (uint32_t shift = 0; shift < 32u; shift += 8u)
-            out |= static_cast<uint32_t>(lerpChannel(static_cast<uint8_t>(c00 >> shift), static_cast<uint8_t>(c10 >> shift),
-                                                     static_cast<uint8_t>(c01 >> shift), static_cast<uint8_t>(c11 >> shift), fx, fy))
-                   << shift;
-        return out;
-#endif
-    }
 }
 
 namespace
@@ -570,21 +612,55 @@ namespace
                                      ((a >= 0x40u) ? 0x8000u : 0u));
     }
 
-    void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
+    // DISPLAY.DH counts screen lines and MAGV repeats each frame buffer line, so the GS reads
+    // (DH + 1) / (MAGV + 1) lines of the buffer and shows every one of them MAGV + 1 times. In interlaced frame
+    // mode (SMODE2 INT=1, FFMD=1) both fields read the same lines, so every buffer line fills two more screen
+    // lines: libgraph programs DH = 2h - 1 for an h-line buffer, and Bully's intro draws 640x224 fields into two
+    // buffers it flips every vblank. outHeight is the number of buffer lines to read; outLineRepeat is how many
+    // screen lines each of them fills.
+    void decodeDisplaySize(uint64_t display64, bool interlacedFrameMode, uint32_t &outWidth, uint32_t &outHeight,
+                           uint32_t &outLineRepeat)
     {
         const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
         const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
         const uint32_t magh = static_cast<uint32_t>((display64 >> 23) & 0x0Fu);
+        const uint32_t magv = static_cast<uint32_t>((display64 >> 27) & 0x03u);
 
         outWidth = (dw + 1u) / (magh + 1u);
         outHeight = dh + 1u;
+        outLineRepeat = 1u;
         if (outWidth < 64u || outHeight < 64u)
         {
             outWidth = kDefaultDisplayWidth;
             outHeight = kDefaultDisplayHeight;
         }
+        else
+        {
+            outLineRepeat = (magv + 1u) * (interlacedFrameMode ? 2u : 1u);
+        }
         outWidth = std::min<uint32_t>(outWidth, kHostFrameWidth);
         outHeight = std::min<uint32_t>(outHeight, kHostFrameHeight);
+        outHeight = std::max<uint32_t>(1u, outHeight / outLineRepeat);
+    }
+
+    // Turns the buffer lines of a copied frame into screen lines by repeating each one `lineRepeat` times, from
+    // the last line up so a line is never overwritten before it has been copied. `rows` becomes the screen lines.
+    void repeatDisplayLines(std::vector<uint8_t> &pixels, uint32_t &rows, uint32_t lineRepeat)
+    {
+        if (lineRepeat <= 1u || rows == 0u || pixels.size() < static_cast<size_t>(rows) * lineRepeat * kHostFrameWidth * 4u)
+            return;
+        const size_t rowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+        for (uint32_t y = rows; y-- > 0u;)
+        {
+            const uint8_t *src = pixels.data() + static_cast<size_t>(y) * rowBytes;
+            for (uint32_t k = 0u; k < lineRepeat; ++k)
+            {
+                uint8_t *dst = pixels.data() + (static_cast<size_t>(y) * lineRepeat + k) * rowBytes;
+                if (dst != src)
+                    std::memmove(dst, src, rowBytes);
+            }
+        }
+        rows *= lineRepeat;
     }
 
     GSFrameReg decodeDisplayFrame(uint64_t dispfb64)
@@ -899,30 +975,15 @@ namespace
         return psm == GS_PSM_CT24 || psm == GS_PSM_Z24;
     }
 
-    // The pages of a span as a mask. Queueing tests and marks several spans of a whole frame per primitive,
-    // which bit by bit cost the GS thread more than 5% of its time in 3D scenes.
-    std::bitset<512> spanMask(const PageSpan &span)
+    // Queueing tests and marks several spans of a whole frame per primitive (see GSMem::PageBits).
+    void markPages(GSMem::PageBits &pages, const PageSpan &span)
     {
-        std::bitset<512> mask;
-        if (span.count == 0u)
-            return mask;
-        if (span.count >= 512u)
-            return mask.set();
-        mask.set();
-        mask >>= 512u - span.count;
-        if (span.first + span.count <= 512u)
-            return mask << span.first;
-        return (mask << span.first) | (mask >> (512u - span.first));
+        pages.markSpan(span.first, span.count);
     }
 
-    void markPages(std::bitset<512> &pages, const PageSpan &span)
+    bool anyPage(const GSMem::PageBits &pages, const PageSpan &span)
     {
-        pages |= spanMask(span);
-    }
-
-    bool anyPage(const std::bitset<512> &pages, const PageSpan &span)
-    {
-        return (pages & spanMask(span)).any();
+        return pages.anyInSpan(span.first, span.count);
     }
 
     struct PixelBounds
@@ -987,6 +1048,272 @@ namespace
             const int rows = std::min(bounds.y1, group * 8 + 7) - std::max(bounds.y0, group * 8) + 1;
             weights[static_cast<size_t>(group)] += width * static_cast<uint64_t>(rows);
         }
+    }
+
+    // Whether a pixel of a primitive can read or change depth memory. ZMSK keeps depth from being written and the NEVER and
+    // ALWAYS tests never read it, so with both the depth buffer is not touched at all (WritePixelFor ignores ZTE).
+    bool usesDepthMemory(const GSContext &ctx)
+    {
+        return !ctx.zbuf.zmask || ((ctx.test >> 17) & 3u) >= 2u;
+    }
+
+    // Whether a pixel can read or change colour memory. It cannot when the alpha test never passes and a failure only
+    // updates depth (ZB_ONLY) or nothing (KEEP), unless a destination alpha test reads the frame.
+    bool usesFrameMemory(const GSContext &ctx)
+    {
+        const uint64_t test = ctx.test;
+        const bool alphaNeverPasses = (test & 1u) != 0u && ((test >> 1) & 7u) == 0u;
+        const uint32_t onFail = static_cast<uint32_t>((test >> 12) & 3u);
+        const bool destinationAlphaTest = ((test >> 14) & 1u) != 0u;
+        return !(alphaNeverPasses && !destinationAlphaTest && (onFail == 0u || onFail == 2u));
+    }
+
+    // The pixels a sprite covers, as DrawSprite takes them: its vertices truncated and less the drawing offset, in either
+    // order, at least a pixel wide and high, and clipped to the scissor. Not valid when it lies outside the scissor.
+    struct SpriteRect
+    {
+        bool valid = false;
+        // The size before clipping, which sets how far its texture coordinates move per pixel.
+        int spanX = 1;
+        int spanY = 1;
+        // The pixels drawn, inclusive.
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = -1;
+        int y1 = -1;
+    };
+
+    SpriteRect spriteRect(const GSPrimitiveBatch &batch)
+    {
+        SpriteRect rect;
+        if (batch.vertexCount < 2u)
+            return rect;
+        const auto &ctx = batch.state.context;
+        const GSVertex &a = batch.vertices[0];
+        const GSVertex &b = batch.vertices[1];
+        constexpr float kLimit = 1.0e8f;
+        if (!(std::fabs(a.x) < kLimit && std::fabs(a.y) < kLimit && std::fabs(b.x) < kLimit && std::fabs(b.y) < kLimit))
+            return rect;
+        const int ofx = static_cast<int>(ctx.xyoffset.ofx >> 4);
+        const int ofy = static_cast<int>(ctx.xyoffset.ofy >> 4);
+        int x0 = static_cast<int>(a.x) - ofx;
+        int y0 = static_cast<int>(a.y) - ofy;
+        int x1 = static_cast<int>(b.x) - ofx;
+        int y1 = static_cast<int>(b.y) - ofy;
+        if (x0 > x1)
+            std::swap(x0, x1);
+        if (y0 > y1)
+            std::swap(y0, y1);
+        rect.spanX = std::max(1, x1 - x0);
+        rect.spanY = std::max(1, y1 - y0);
+        const int lastX = x0 + rect.spanX - 1;
+        const int lastY = y0 + rect.spanY - 1;
+        const int sx0 = static_cast<int>(ctx.scissor.x0), sx1 = static_cast<int>(ctx.scissor.x1);
+        const int sy0 = static_cast<int>(ctx.scissor.y0), sy1 = static_cast<int>(ctx.scissor.y1);
+        if (sx1 < sx0 || sy1 < sy0 || lastX < sx0 || x0 > sx1 || lastY < sy0 || y0 > sy1)
+            return rect;
+        rect.x0 = std::clamp(x0, sx0, sx1);
+        rect.y0 = std::clamp(y0, sy0, sy1);
+        rect.x1 = std::clamp(lastX, sx0, sx1);
+        rect.y1 = std::clamp(lastY, sy0, sy1);
+        rect.valid = true;
+        return rect;
+    }
+
+    // The texels along one axis that sampling coordinates in [lo, hi] can read, from lowMargin texels below the one holding
+    // lo to highMargin above the one holding hi. False when the wrap mode can send a read anywhere in the texture, or the
+    // coordinates cannot be bounded.
+    bool narrowTexelAxis(double lo, double hi, uint32_t size, uint32_t mode, int64_t lowMargin, int64_t highMargin, uint32_t &first, uint32_t &last)
+    {
+        if (!(lo <= hi) || lo < -1.0e6 || hi > 1.0e6 || size == 0u)
+            return false;
+        const int64_t low = static_cast<int64_t>(std::floor(lo)) - lowMargin;
+        const int64_t high = static_cast<int64_t>(std::floor(hi)) + highMargin;
+        const int64_t top = static_cast<int64_t>(size) - 1;
+        if (mode == 1u) // CLAMP
+        {
+            first = static_cast<uint32_t>(std::clamp<int64_t>(low, 0, top));
+            last = static_cast<uint32_t>(std::clamp<int64_t>(high, 0, top));
+            return true;
+        }
+        if (mode == 0u && (size & (size - 1u)) == 0u && low >= 0 && high <= top) // REPEAT that never wraps
+        {
+            first = static_cast<uint32_t>(low);
+            last = static_cast<uint32_t>(high);
+            return true;
+        }
+        return false;
+    }
+
+    struct TexelBox
+    {
+        uint32_t u0 = 0u;
+        uint32_t v0 = 0u;
+        uint32_t u1 = 0u;
+        uint32_t v1 = 0u;
+    };
+
+    // The texels a primitive can sample. A sprite interpolates between the texture coordinates of its two vertices, which
+    // therefore bound those of every pixel; anything else, and wrap modes that can reach anywhere, keep the declared extent.
+    TexelBox sampledTexels(const GSPrimitiveBatch &batch, const SpriteRect &sprite, uint32_t extentU, uint32_t extentV)
+    {
+        TexelBox box;
+        box.u1 = extentU - 1u;
+        box.v1 = extentV - 1u;
+        const GSDrawState &state = batch.state;
+        if (state.prim.type != GS_PRIM_SPRITE || batch.vertexCount < 2u)
+            return box;
+        const uint32_t sizeU = std::max<uint32_t>(state.textureWidth, 1u);
+        const uint32_t sizeV = std::max<uint32_t>(state.textureHeight, 1u);
+        const GSVertex &a = batch.vertices[0];
+        const GSVertex &b = batch.vertices[1];
+        double ua, va, ub, vb;
+        // How many texels below the lowest coordinate and above the highest a read can reach, per axis.
+        int64_t lowU = 1, highU = 1, lowV = 1, highV = 1;
+        if (state.prim.fst)
+        {
+            // DrawSprite interpolates the whole texels of the vertices between the centres of the first and last pixel, rounded
+            // to a sixteenth of a texel (which keeps their order). Nearest sampling truncates the coordinate, so it stays
+            // within the vertices. A bilinear read takes the texel half a texel back and the next one: that never lies above
+            // the last vertex, and below the first vertex only if the coordinate moves by less than a texel a pixel, which puts
+            // the centre of the first pixel less than half a texel in.
+            ua = static_cast<double>(a.u >> 4);
+            va = static_cast<double>(a.v >> 4);
+            ub = static_cast<double>(b.u >> 4);
+            vb = static_cast<double>(b.v >> 4);
+            const bool stepsU = sprite.valid && std::fabs(ub - ua) >= static_cast<double>(sprite.spanX);
+            const bool stepsV = sprite.valid && std::fabs(vb - va) >= static_cast<double>(sprite.spanY);
+            lowU = (!state.linearFilter || stepsU) ? 0 : 1;
+            lowV = (!state.linearFilter || stepsV) ? 0 : 1;
+            highU = 0;
+            highV = 0;
+        }
+        else
+        {
+            // DrawSprite divides each vertex's S and T by its Q (a Q too small to divide by counts as 1) and scales them.
+            auto divisor = [](float q) { return std::fabs(q) > 1.0e-8f ? static_cast<double>(q) : 1.0; };
+            const double qa = divisor(a.q);
+            const double qb = divisor(b.q);
+            ua = static_cast<double>(a.s) / qa * static_cast<double>(sizeU);
+            va = static_cast<double>(a.t) / qa * static_cast<double>(sizeV);
+            ub = static_cast<double>(b.s) / qb * static_cast<double>(sizeU);
+            vb = static_cast<double>(b.t) / qb * static_cast<double>(sizeV);
+        }
+        const uint64_t clamp = state.context.clamp;
+        narrowTexelAxis(std::min(ua, ub), std::max(ua, ub), sizeU, static_cast<uint32_t>(clamp & 0x3u), lowU, highU, box.u0, box.u1);
+        narrowTexelAxis(std::min(va, vb), std::max(va, vb), sizeV, static_cast<uint32_t>((clamp >> 2) & 0x3u), lowV, highV, box.v0, box.v1);
+        return box;
+    }
+
+    // The memory a primitive can read or write, as sets of VRAM pages, and whether that forces it to be drawn alone.
+    struct PrimitiveReach
+    {
+        // Pages its pixels can change (frame) or read or change (depth).
+        PageSpan frame;
+        PageSpan depth;
+        // The same without a buffer whose top byte a 24-bit write leaves alone (see keepsTopByte).
+        PageSpan frameTop;
+        PageSpan depthTop;
+        // Pages it can sample.
+        PageSpan texture;
+        // What the whole scissor covers; a batch is keyed by these (see QueuePrimitive).
+        PageSpan frameScissor;
+        PageSpan depthScissor;
+        bool topReader = false;
+        bool selfAlias = false;
+        bool trackable = false;
+        enum class Alone : uint8_t
+        {
+            No,
+            SharedMemory,
+            SelfSampling,
+        };
+        Alone alone = Alone::No;
+        // Which test fired, for PS2X_GS_STATS.
+        uint32_t aloneDetail = 0u;
+    };
+
+    PrimitiveReach analyzePrimitive(const GSPrimitiveBatch &batch, const PixelBounds &bounds)
+    {
+        const GSDrawState &state = batch.state;
+        const auto &ctx = state.context;
+        const uint32_t maxX = ctx.scissor.x1;
+        const uint32_t maxY = ctx.scissor.y1;
+        const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
+        const uint32_t frameBase = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+        const uint32_t depthBase = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+        PrimitiveReach reach;
+        reach.frameScissor = pageSpan(frameBase, fbw, ctx.frame.psm, 0u, 0u, maxX, maxY);
+        reach.depthScissor = pageSpan(depthBase, fbw, ctx.zbuf.psm, 0u, 0u, maxX, maxY);
+
+        // The pixels the primitive can reach. A sprite covers exactly the pixels DrawSprite gives it; for anything else it is
+        // the box of its vertices within the scissor (every rasterizer stays inside it), with a pixel of slack all round.
+        // A primitive with no box in the scissor draws nothing; the whole scissor stands in for it.
+        const SpriteRect sprite = state.prim.type == GS_PRIM_SPRITE ? spriteRect(batch) : SpriteRect{};
+        bool boxed = false;
+        uint32_t boxX0 = 0u, boxY0 = 0u, boxX1 = maxX, boxY1 = maxY;
+        if (sprite.valid)
+        {
+            boxed = true;
+            boxX0 = static_cast<uint32_t>(sprite.x0);
+            boxY0 = static_cast<uint32_t>(sprite.y0);
+            boxX1 = static_cast<uint32_t>(sprite.x1);
+            boxY1 = static_cast<uint32_t>(sprite.y1);
+        }
+        else if (!bounds.empty())
+        {
+            boxed = true;
+            boxX0 = static_cast<uint32_t>(std::max(bounds.x0 - 1, 0));
+            boxY0 = static_cast<uint32_t>(std::max(bounds.y0 - 1, 0));
+            boxX1 = std::min(static_cast<uint32_t>(std::max(bounds.x1 + 1, 0)), maxX);
+            boxY1 = std::min(static_cast<uint32_t>(std::max(bounds.y1 + 1, 0)), maxY);
+        }
+        if (usesFrameMemory(ctx))
+            reach.frame = boxed ? pageSpan(frameBase, fbw, ctx.frame.psm, boxX0, boxY0, boxX1, boxY1) : reach.frameScissor;
+        if (usesDepthMemory(ctx))
+            reach.depth = boxed ? pageSpan(depthBase, fbw, ctx.zbuf.psm, boxX0, boxY0, boxX1, boxY1) : reach.depthScissor;
+        if (state.prim.tme)
+        {
+            const auto &tex = ctx.tex0;
+            const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
+            const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
+            const TexelBox box = sampledTexels(batch, sprite, extentU, extentV);
+            reach.texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, box.u0, box.v0, box.u1, box.v1);
+        }
+        // T8H/T4HL/T4HH sample only the top byte of 32-bit words, which RGB24/Z24 writes leave alone, so
+        // such reads do not depend on the order of those writes.
+        reach.topReader = reach.texture.count != 0u && readsTopByteOnly(ctx.tex0.psm);
+        reach.frameTop = keepsTopByte(ctx.frame.psm) ? PageSpan{} : reach.frame;
+        reach.depthTop = keepsTopByte(ctx.zbuf.psm) ? PageSpan{} : reach.depth;
+        auto readsChanged = [&](const PageSpan &written, const PageSpan &writtenTop)
+        {
+            return reach.topReader ? spansOverlap(reach.texture, writtenTop) : spansOverlap(reach.texture, written);
+        };
+
+        // A pixel's colour and depth must not share memory, and the primitive must not sample anything its
+        // own writes change; otherwise it is drawn alone, in order.
+        const bool sharesMemory = spansOverlap(reach.frame, reach.depth);
+        const bool readsFrame = reach.texture.count != 0u && readsChanged(reach.frame, reach.frameTop);
+        const bool readsDepth = reach.texture.count != 0u && readsChanged(reach.depth, reach.depthTop);
+        if (sharesMemory || readsFrame || readsDepth)
+        {
+            reach.alone = PrimitiveReach::Alone::SharedMemory;
+            reach.aloneDetail = (sharesMemory ? 1u : 0u) | (readsFrame ? 2u : 0u) | (readsDepth ? 4u : 0u);
+            return reach;
+        }
+        reach.selfAlias = reach.texture.count != 0u && (spansOverlap(reach.texture, reach.frame) || spansOverlap(reach.texture, reach.depth));
+        // Tracked batches log overwritten words through direct target addressing, and rely on every
+        // primitive reading a texel before writing a pixel and on all of them writing the same pages.
+        const bool samplesEveryPixel = state.prim.type == GS_PRIM_SPRITE || state.prim.type == GS_PRIM_TRIANGLE ||
+                                       state.prim.type == GS_PRIM_TRISTRIP || state.prim.type == GS_PRIM_TRIFAN;
+        reach.trackable = state.prim.tme && samplesEveryPixel && GSMem::TargetPixelOffset(ctx.frame.psm) && GSMem::TargetPixelOffset(ctx.zbuf.psm);
+        if (reach.selfAlias && !reach.trackable)
+        {
+            reach.alone = PrimitiveReach::Alone::SelfSampling;
+            reach.aloneDetail = (samplesEveryPixel ? 1u : 0u) | (GSMem::TargetPixelOffset(ctx.frame.psm) ? 2u : 0u) |
+                                (GSMem::TargetPixelOffset(ctx.zbuf.psm) ? 4u : 0u);
+        }
+        return reach;
     }
 }
 
@@ -1058,52 +1385,27 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
 {
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
-    const uint32_t maxX = ctx.scissor.x1;
-    const uint32_t maxY = ctx.scissor.y1;
     const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
-    const PageSpan frame = pageSpan(GSInternal::framePageBaseToBlock(ctx.frame.fbp), fbw, ctx.frame.psm, 0u, 0u, maxX, maxY);
-    const PageSpan depth = pageSpan(GSInternal::framePageBaseToBlock(ctx.zbuf.zbp), fbw, ctx.zbuf.psm, 0u, 0u, maxX, maxY);
-    PageSpan texture{};
-    if (state.prim.tme)
-    {
-        const auto &tex = ctx.tex0;
-        const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
-        const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
-        texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, extentU - 1u, extentV - 1u);
-    }
-    // T8H/T4HL/T4HH sample only the top byte of 32-bit words, which RGB24/Z24 writes leave alone, so
-    // such reads do not depend on the order of those writes.
-    const bool topReader = texture.count != 0u && readsTopByteOnly(ctx.tex0.psm);
-    const PageSpan frameTop = keepsTopByte(ctx.frame.psm) ? PageSpan{} : frame;
-    const PageSpan depthTop = keepsTopByte(ctx.zbuf.psm) ? PageSpan{} : depth;
-    auto readsChanged = [&](const PageSpan &written, const PageSpan &writtenTop)
-    {
-        return topReader ? spansOverlap(texture, writtenTop) : spansOverlap(texture, written);
-    };
+    const PixelBounds bounds = primitiveBounds(batch);
+    const PrimitiveReach reach = analyzePrimitive(batch, bounds);
+    const PageSpan &frame = reach.frame;
+    const PageSpan &depth = reach.depth;
+    const PageSpan &texture = reach.texture;
+    const PageSpan &frameTop = reach.frameTop;
+    const PageSpan &depthTop = reach.depthTop;
+    const bool topReader = reach.topReader;
+    const bool selfAlias = reach.selfAlias;
+    const bool trackable = reach.trackable;
 
-    // A pixel's colour and depth must not share memory, and the primitive must not sample anything its
-    // own writes change; otherwise it is drawn alone, in order.
-    if (spansOverlap(frame, depth) || (texture.count != 0u && (readsChanged(frame, frameTop) || readsChanged(depth, depthTop))))
+    if (reach.alone != PrimitiveReach::Alone::No)
     {
         FlushPendingUnlocked(FlushReason::DrawAlone);
         GSStatTimer timer(kTimeAlone);
         if (gsStatsEnabled())
+        {
             gsStats().alonePrims.fetch_add(1u, std::memory_order_relaxed);
-        DrawPrimitive(batch);
-        return;
-    }
-    const bool selfAlias = texture.count != 0u && (spansOverlap(texture, frame) || spansOverlap(texture, depth));
-    // Tracked batches log overwritten words through direct target addressing, and rely on every
-    // primitive reading a texel before writing a pixel and on all of them writing the same pages.
-    const bool samplesEveryPixel = state.prim.type == GS_PRIM_SPRITE || state.prim.type == GS_PRIM_TRIANGLE ||
-                                   state.prim.type == GS_PRIM_TRISTRIP || state.prim.type == GS_PRIM_TRIFAN;
-    const bool trackable = state.prim.tme && samplesEveryPixel && GSMem::TargetPixelOffset(ctx.frame.psm) && GSMem::TargetPixelOffset(ctx.zbuf.psm);
-    if (selfAlias && !trackable)
-    {
-        FlushPendingUnlocked(FlushReason::DrawAlone);
-        GSStatTimer timer(kTimeAlone);
-        if (gsStatsEnabled())
-            gsStats().alonePrims.fetch_add(1u, std::memory_order_relaxed);
+            recordAloneStat(reach.alone == PrimitiveReach::Alone::SharedMemory ? 0u : 1u, batch, reach.aloneDetail);
+        }
         DrawPrimitive(batch);
         return;
     }
@@ -1113,8 +1415,10 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     const uint64_t targetKey = (static_cast<uint64_t>(ctx.frame.fbp) << 0u) ^ (static_cast<uint64_t>(fbw) << 12u) ^
                                (static_cast<uint64_t>(ctx.frame.psm) << 20u) ^ (static_cast<uint64_t>(ctx.zbuf.zbp) << 28u) ^
                                (static_cast<uint64_t>(ctx.zbuf.psm) << 40u) ^ (1ull << 63u);
-    const uint64_t spanKey = (static_cast<uint64_t>(frame.first) << 0u) | (static_cast<uint64_t>(frame.count) << 16u) |
-                             (static_cast<uint64_t>(depth.first) << 32u) | (static_cast<uint64_t>(depth.count) << 48u);
+    // A tracked batch needs every primitive to write the same pages, so its key is the pages of the whole scissor
+    // rather than of the primitive's own box.
+    const uint64_t spanKey = (static_cast<uint64_t>(reach.frameScissor.first) << 0u) | (static_cast<uint64_t>(reach.frameScissor.count) << 16u) |
+                             (static_cast<uint64_t>(reach.depthScissor.first) << 32u) | (static_cast<uint64_t>(reach.depthScissor.count) << 48u);
     auto aliasesPending = [&]()
     {
         return selfAlias || anyPage(m_pendingWritePages, texture) || anyPage(m_pendingTexturePages, frame) ||
@@ -1194,13 +1498,19 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     }
     m_pendingClutIndex.push_back(clutIndex);
     m_pending.push_back(batch);
-    const PixelBounds bounds = primitiveBounds(batch);
     // A row of slack on each side: bands only use this to skip primitives that cannot reach them.
     m_pendingRows.push_back(bounds.empty() ? RowRange{0, -1} : RowRange{bounds.y0 - 1, bounds.y1 + 1});
     addRowWeights(m_pendingRowWeights, bounds);
     m_pendingPixels += bounds.area();
     if (m_pending.size() >= kMaxPendingPrimitives || m_pendingPixels >= kMaxPendingPixels)
         FlushPendingAsyncUnlocked(FlushReason::Full);
+}
+
+bool GSCpuBackend::DrawsAlone(const GSPrimitiveBatch &batch)
+{
+    if (batch.vertexCount == 0u)
+        return false;
+    return analyzePrimitive(batch, primitiveBounds(batch)).alone != PrimitiveReach::Alone::No;
 }
 
 void GSCpuBackend::ClearPendingUnlocked()
@@ -1418,7 +1728,7 @@ void GSCpuBackend::FinishTracked()
     const InFlight &f = m_inflight;
     const std::vector<GSMem::TexturePageCache> &caches = m_bandCaches;
     const uint32_t bands = static_cast<uint32_t>(f.bands.size());
-    const std::bitset<512> &kept = f.kept;
+    const GSMem::PageBits &kept = f.kept;
     const uint32_t cachedBefore = f.cachedBefore;
 
     // The page of the last texel read in serial order is where the cache ends.
@@ -1526,8 +1836,10 @@ void GSCpuBackend::FinishUntracked()
 
 namespace
 {
-    // Bounds the backlog: the producer waits rather than queueing several frames of geometry.
-    constexpr size_t kMaxQueuedCommands = 2048u;
+    // Bounds the backlog: the producer waits rather than queueing several frames of geometry. The scene at the school
+    // gate sends about 13000 commands per frame and the GS thread is busy most of the time, so a bound of 2048 had the
+    // EE thread wait for a whole batch to drain about a tenth of the time; 8192 holds about half a frame there.
+    constexpr size_t kMaxQueuedCommands = 8192u;
 }
 
 void GSCpuBackend::SetAsync(bool enabled)
@@ -1605,9 +1917,11 @@ void GSCpuBackend::WaitForQueue() const
 void GSCpuBackend::RunQueue()
 {
     ThreadNaming::SetCurrentThreadName("GSThread");
+    // Swapped with m_queue for every batch and cleared, never destroyed, so neither side allocates per command once
+    // both have grown to the size of the backlog.
+    std::vector<Command> work;
     for (;;)
     {
-        std::deque<Command> work;
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             GSStatTimer idleTimer(kTimeIdle);
@@ -1632,6 +1946,7 @@ void GSCpuBackend::RunQueue()
             std::lock_guard<std::mutex> lock(m_queueMutex);
             ++m_queueCompleted;
         }
+        work.clear();
         bool idle = false;
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
@@ -2315,7 +2630,7 @@ namespace
     // Calls write(frameTag, depthTag) with the target formats as compile-time constants for the
     // combinations 3D scenes draw with, and as GSCpuBackend::kAnyTarget otherwise.
     template <typename Write>
-    __attribute__((always_inline)) inline void dispatchTargetFormats(uint32_t fpsm, uint32_t zpsm, Write &&write)
+    PS2_GS_FORCE_INLINE void dispatchTargetFormats(uint32_t fpsm, uint32_t zpsm, Write &&write)
     {
         constexpr uint32_t kAny = 0xFFu;
         auto withDepth = [&](auto frameTag)
@@ -2374,7 +2689,7 @@ struct GSCpuBackend::PixelPipeline
     GSMem::PixelOffsetFn depthOffset = nullptr;
     // Set in tracked batches: words overwritten in undoPages are logged for the pixel being drawn.
     std::vector<UndoEntry> *undo = nullptr;
-    const std::bitset<512> *undoPages = nullptr;
+    const GSMem::PageBits *undoPages = nullptr;
     uint32_t primitive = 0;
 };
 
@@ -2444,7 +2759,7 @@ namespace
 }
 
 // Runs for most pixels of a tracked batch; as a call it cost about 5% of their raster time.
-__attribute__((always_inline)) inline void GSCpuBackend::RecordUndo(const PixelPipeline &pipe, const uint8_t *pixel, int x, int y)
+PS2_GS_FORCE_INLINE void GSCpuBackend::RecordUndo(const PixelPipeline &pipe, const uint8_t *pixel, int x, int y)
 {
     // Only RGB24/Z24 targets write tracked pages, so the whole word is the pixel's.
     const uint32_t offset = static_cast<uint32_t>(pixel - m_vram);
@@ -2459,13 +2774,13 @@ __attribute__((always_inline)) inline void GSCpuBackend::RecordUndo(const PixelP
     pipe.undo->push_back(entry);
 }
 
-__attribute__((always_inline)) inline bool GSCpuBackend::WritePixel(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
+PS2_GS_FORCE_INLINE bool GSCpuBackend::WritePixel(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
 {
     return WritePixelFor<kAnyTarget, kAnyTarget>(pipe, x, y, z, r, g, b, a, fog);
 }
 
 template <uint32_t FramePsm, uint32_t DepthPsm>
-__attribute__((always_inline)) inline bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
+PS2_GS_FORCE_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
 {
     // With the formats fixed, the format switches below fold away and addressing inlines.
     constexpr bool knownFrame = FramePsm != kAnyTarget;
@@ -3096,12 +3411,12 @@ GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int
     return axis;
 }
 
-__attribute__((always_inline)) inline uint32_t GSCpuBackend::SampleTexel(const TextureSampler &sampler, int u, int v)
+PS2_GS_FORCE_INLINE uint32_t GSCpuBackend::SampleTexel(const TextureSampler &sampler, int u, int v)
 {
     return ConvertTexel(sampler, sampler.fetch(*sampler.cache, m_vram, sampler.tbp0, sampler.tbw, static_cast<u32>(u), static_cast<u32>(v)));
 }
 
-__attribute__((always_inline)) inline uint32_t GSCpuBackend::ConvertTexel(const TextureSampler &sampler, uint32_t out)
+PS2_GS_FORCE_INLINE uint32_t GSCpuBackend::ConvertTexel(const TextureSampler &sampler, uint32_t out)
 {
     if (sampler.clut)
         return sampler.clut[static_cast<u8>(out)];
@@ -3391,10 +3706,11 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
     float fx2 = v2.x - static_cast<float>(ofx);
     float fy2 = v2.y - static_cast<float>(ofy);
 
-    int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
-    int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
-    int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
-    int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
+    // Pairwise: the initializer-list overloads are a loop the compiler does not unroll, once per triangle.
+    int minX = static_cast<int>(std::floor(std::min(std::min(fx0, fx1), fx2)));
+    int maxX = static_cast<int>(std::ceil(std::max(std::max(fx0, fx1), fx2)));
+    int minY = static_cast<int>(std::floor(std::min(std::min(fy0, fy1), fy2)));
+    int maxY = static_cast<int>(std::ceil(std::max(std::max(fy0, fy1), fy2)));
 
     minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
     maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
@@ -4240,15 +4556,17 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     const GSSmode2State smode2 = decodeSMode2(request.smode2);
     // In interlaced field mode (SMODE2 INT=1, FFMD=0) each field reads alternate lines of the same
     // full-height buffer and a TV shows both, so the host presents the whole buffer instead of
-    // line-doubling one field, which halved the vertical resolution.
-    (void)smode2;
+    // line-doubling one field, which halved the vertical resolution. In interlaced frame mode
+    // (INT=1, FFMD=1) the buffer is field-sized and decodeDisplaySize doubles each of its lines.
+    const bool interlacedFrameMode = smode2.interlaced && smode2.frameMode;
     const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
     const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
     const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
     const GSDisplayReadOrigin origin2 = decodeDisplayReadOrigin(request.dispfb2);
     uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
-    decodeDisplaySize(request.display1, width1, height1);
-    decodeDisplaySize(request.display2, width2, height2);
+    uint32_t lineRepeat1 = 1u, lineRepeat2 = 1u;
+    decodeDisplaySize(request.display1, interlacedFrameMode, width1, height1, lineRepeat1);
+    decodeDisplaySize(request.display2, interlacedFrameMode, width2, height2, lineRepeat2);
     const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
     const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2);
     if (!valid1 && !valid2)
@@ -4304,6 +4622,8 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         if (copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1) &&
             copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2))
         {
+            repeatDisplayLines(crt1, height1, lineRepeat1);
+            repeatDisplayLines(crt2, height2, lineRepeat2);
             result.width = std::max(width1, width2);
             result.height = std::max(height1, height2);
             result.pixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
@@ -4347,6 +4667,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     GSFrameReg selected = displayFrame;
     if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
         return {};
+    repeatDisplayLines(result.pixels, result.height, valid1 ? lineRepeat1 : lineRepeat2);
     normalizePresentationAlpha(result.pixels, result.width, result.height);
     result.displayFbp = displayFrame.fbp;
     result.sourceFbp = selected.fbp;

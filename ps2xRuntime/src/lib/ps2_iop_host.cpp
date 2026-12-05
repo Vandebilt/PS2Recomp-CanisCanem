@@ -508,6 +508,30 @@ bool PS2IopHostAdapter::invokeGuestFunction(uint64_t callToken,
     return false;
 }
 
+bool PS2IopHostAdapter::findEeRpcServer(uint32_t sid, ps2x::iop::EeRpcServer &server) const
+{
+    uint32_t serverData = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_rpc_mutex);
+        const auto registered = g_rpc_servers.find(sid);
+        if (registered == g_rpc_servers.end())
+        {
+            return false;
+        }
+        serverData = registered->second.sd_ptr;
+    }
+
+    uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+    const auto *data = reinterpret_cast<const t_SifRpcServerData *>(getMemPtr(rdram, serverData));
+    // Descriptors without a function are the runtime's stand-ins for IOP services, not EE servers.
+    if (!data || data->func == 0u)
+    {
+        return false;
+    }
+    server = {serverData, data->buf, data->cbuf};
+    return true;
+}
+
 bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
                                        const void *packet,
                                        size_t packetSize)

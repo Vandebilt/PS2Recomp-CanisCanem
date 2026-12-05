@@ -2,6 +2,11 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "ps2_iop_host.h"
+#include "emulator/core/iop_cpu.h"
+#include "emulator/core/iop_kernel.h"
+#include "emulator/core/iop_memory.h"
+#include "emulator/imports/iop_cdvd.h"
 
 #include <filesystem>
 #include <fstream>
@@ -747,6 +752,96 @@ void register_ps2_runtime_io_tests()
             t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdLayerSearchFile should resolve the extracted file");
             t.Equals(readGuestU32(test.rdram.data(), fileAddr + 4), 6u,
                      "sceCdLayerSearchFile should report the host file size");
+        });
+
+        tc.Run("sceCdSearchFile hands out a sector the IOP drive reads the same file from", [](TestCase &t)
+        {
+            // Games get the sector number on the EE side and hand it to their own IOP streaming
+            // module, so both sides have to number the disc the same way.
+            TestContext test;
+
+            const std::filesystem::path directory = test.paths.cdRoot / "DRIVE";
+            std::filesystem::create_directories(directory);
+            const std::string payload = "intro movie payload";
+            {
+                // A neighbour that sorts first, so the wanted file does not start the data area.
+                std::ofstream neighbour(directory / "AUDIO.BIN", std::ios::binary);
+                neighbour << std::string(5000u, 'A');
+                std::ofstream movie(directory / "INTRO.PSS", std::ios::binary);
+                movie << payload;
+            }
+
+            constexpr uint32_t fileAddr = GUEST_BUFFER_AREA_START + 0x1D00;
+            constexpr uint32_t pathAddr = GUEST_STRING_AREA_START + 0xC00;
+            writeGuestString(test.rdram.data(), pathAddr, "\\DRIVE\\INTRO.PSS;1");
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, fileAddr);
+            setRegU32(test.ctx, 5, pathAddr);
+            ps2_stubs::sceCdSearchFile(test.rdram.data(), &test.ctx, &test.runtime);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdSearchFile should find the file");
+            const uint32_t sector = readGuestU32(test.rdram.data(), fileAddr);
+
+            PS2IopHostAdapter host(test.runtime);
+            ps2x::iop::detail::IopMemory memory;
+            ps2x::iop::detail::IopKernel kernel(memory);
+            kernel.reset();
+            ps2x::iop::detail::IopCdvd drive(host, memory, kernel);
+            drive.reset();
+
+            // The drive only writes into IOP memory that belongs to someone.
+            const uint32_t iopBuffer = memory.allocate(2048u);
+            t.IsTrue(iopBuffer != 0u, "the test needs an IOP buffer");
+            ps2x::iop::detail::IopCpuState cpu{};
+            cpu.gpr[4] = sector;
+            cpu.gpr[5] = 1u;
+            cpu.gpr[6] = iopBuffer;
+            t.IsTrue(drive.dispatchImport(6u, cpu), "cdvdman:6 (sceCdRead) should be handled");
+            t.Equals(cpu.gpr[2], 1u, "the IOP drive should accept the sector sceCdSearchFile returned");
+            std::string readBack(payload.size(), '\0');
+            (void)memory.readRam(iopBuffer, readBack.data(), readBack.size());
+            t.Equals(readBack, payload, "the IOP drive should read the file sceCdSearchFile found");
+
+            constexpr uint32_t eeBuffer = GUEST_BUFFER_AREA_START + 0x2400;
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, sector);
+            setRegU32(test.ctx, 5, 1u);
+            setRegU32(test.ctx, 6, eeBuffer);
+            ps2_stubs::sceCdRead(test.rdram.data(), &test.ctx, &test.runtime);
+            t.IsTrue(std::memcmp(test.rdram.data() + eeBuffer, payload.data(), payload.size()) == 0,
+                     "sceCdRead on the EE side should still read the same file");
+        });
+
+        tc.Run("IOP modules can bind to the RPC servers the game registered", [](TestCase &t)
+        {
+            TestContext test;
+            constexpr uint32_t kServerData = GUEST_BUFFER_AREA_START + 0x2800;
+            constexpr uint32_t kPlaceholderData = GUEST_BUFFER_AREA_START + 0x2900;
+            constexpr uint32_t kBuffer = GUEST_BUFFER_AREA_START + 0x2A00;
+            constexpr uint32_t kStack = GUEST_BUFFER_AREA_START + 0x2F00;
+            constexpr uint32_t kSid = 0x0BB1ABBAu;
+            constexpr uint32_t kPlaceholderSid = 0x0BB1ADDAu;
+
+            const auto registerServer = [&](uint32_t serverData, uint32_t sid, uint32_t function)
+            {
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, serverData);
+                setRegU32(test.ctx, 5, sid);
+                setRegU32(test.ctx, 6, function);
+                setRegU32(test.ctx, 7, kBuffer);
+                setRegU32(test.ctx, 29, kStack);
+                ps2_syscalls::SifRegisterRpc(test.rdram.data(), &test.ctx, &test.runtime);
+            };
+            registerServer(kServerData, kSid, 0x00123400u);
+            registerServer(kPlaceholderData, kPlaceholderSid, 0u);
+
+            PS2IopHostAdapter host(test.runtime);
+            const auto scope = host.enterCall(&test.ctx, test.rdram.data());
+            ps2x::iop::EeRpcServer server{};
+            t.IsTrue(host.findEeRpcServer(kSid, server), "a server the game registered should be found");
+            t.Equals(server.serverData, kServerData, "the binding should point at the game's server data");
+            t.Equals(server.buffer, kBuffer, "the binding should carry the server's buffer");
+            t.IsFalse(host.findEeRpcServer(kPlaceholderSid, server), "a server without a function cannot be bound");
+            t.IsFalse(host.findEeRpcServer(0x0BB1FFFFu, server), "an unknown id has no server");
         });
 
         tc.Run("sceCdRead reads from explicit cdImage path", [](TestCase &t)

@@ -53,10 +53,26 @@ namespace ps2x::iop
         std::array<uint32_t, 5> arguments{};
     };
 
+    // An RPC server the EE game registered with sceSifRegisterRpc.
+    struct EeRpcServer
+    {
+        uint32_t serverData = 0;
+        uint32_t buffer = 0;
+        uint32_t callbackBuffer = 0;
+    };
+
     class IopHost
     {
     public:
         virtual ~IopHost() = default;
+
+        // Looks up a server the EE game registered, for IOP modules that bind to it.
+        virtual bool findEeRpcServer(uint32_t sid, EeRpcServer &server) const
+        {
+            (void)sid;
+            (void)server;
+            return false;
+        }
 
         virtual bool readGuest(uint32_t address, void *destination, size_t size) const = 0;
         virtual bool writeGuest(uint32_t address, const void *source, size_t size) = 0;

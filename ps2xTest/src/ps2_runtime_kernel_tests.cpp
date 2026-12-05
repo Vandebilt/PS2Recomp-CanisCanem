@@ -340,6 +340,26 @@ namespace
         ExitThread(rdram, ctx, runtime);
     }
 
+    constexpr uint32_t K_COUNT_MAIN = 0x300500u;
+    uint32_t gCountSamples[6] = {};
+
+    // Samples COP0 Count the way recompiled code does (mfc0/mtc0 Count call these runtime methods).
+    void countProbeMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gCountSamples[0] = runtime->readEeCount();
+        (void)runtime->eeCheckpointDue(1000u);
+        gCountSamples[1] = runtime->readEeCount();
+        runtime->writeEeCount(5000u);
+        gCountSamples[2] = runtime->readEeCount();
+        (void)runtime->eeCheckpointDue(100u);
+        gCountSamples[3] = runtime->readEeCount();
+        runtime->writeEeCount(0xFFFFFFF0u);
+        (void)runtime->eeCheckpointDue(32u);
+        gCountSamples[4] = runtime->readEeCount();
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
     void schedulerTraceA(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         GuestExecutionProbe probe(runtime);
@@ -376,6 +396,108 @@ namespace
         ctx->pc = 0u;
         runtime->requestStop();
     }
+
+    uint64_t gSchedulerRotateCycles = 0u;
+
+    // Rotates its own priority and records whether the call came back to the caller. A dispatcher transfer unwinds
+    // this frame, so the lines after the call run only when the kernel let the thread go on without one.
+    void schedulerRotateLone(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gSchedulerTrace->push_back(10);
+        ctx->pc = K_SCHED_A_RESUME;
+        setRegU32(*ctx, 4, 5u);
+        const uint64_t before = runtime->eeScheduler().eeCycle();
+        RotateThreadReadyQueue(rdram, ctx, runtime);
+        gSchedulerRotateCycles = runtime->eeScheduler().eeCycle() - before;
+        gSchedulerTrace->push_back(12);
+    }
+
+    // The same rotation with an event already waiting for the dispatcher.
+    void schedulerRotateLoneWithEvent(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        runtime->eeScheduler().postEvent(EeEvent{EeEventType::Dmac, 0u, 0u});
+        schedulerRotateLone(rdram, ctx, runtime);
+    }
+
+    constexpr uint32_t K_DEFER_STUB = 0x302100u;
+    constexpr uint32_t K_DEFER_STUB_AFTER = 0x302108u;
+    constexpr uint32_t K_DEFER_CALLER = 0x302200u;
+    constexpr uint32_t K_DEFER_RESUME = 0x302210u;
+    constexpr uint32_t K_DEFER_PEER = 0x302300u;
+    constexpr uint32_t K_DEFER_PEER_RESUME = 0x302310u;
+    constexpr uint32_t K_DEFER_LEAF = 0x302400u;
+
+    // A generated syscall stub: v1 = RotateThreadReadyQueue, syscall, then `jr $ra`. Trace 12 marks the code after the
+    // syscall: it runs before the peer when the switch waits for the stub to return, after the peer when it throws.
+    void deferStub(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != K_DEFER_STUB_AFTER)
+        {
+            setRegU32(*ctx, 3, 0x2Bu);
+            setRegU32(*ctx, 4, 5u);
+            ctx->pc = K_DEFER_STUB_AFTER;
+            runtime->handleSyscall(rdram, ctx, 0u);
+        }
+        gSchedulerTrace->push_back(12);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    // Game code that calls the stub the way generated code calls any function.
+    void deferCaller(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == K_DEFER_CALLER)
+        {
+            gSchedulerTrace->push_back(10);
+            setRegU32(*ctx, 31, K_DEFER_RESUME);
+            if (!runtime->dispatchGuestBranch(rdram, ctx, K_DEFER_STUB, K_DEFER_CALLER, K_DEFER_RESUME,
+                                              PS2Runtime::GuestBranchKind::DirectCall, "JAL"))
+            {
+                return;
+            }
+        }
+        gSchedulerTrace->push_back(11);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    // The same thread, but it tail-jumps to the stub, so the scheduler itself runs the stub.
+    void deferTailJump(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        gSchedulerTrace->push_back(10);
+        setRegU32(*ctx, 31, K_DEFER_RESUME);
+        ctx->pc = K_DEFER_STUB;
+    }
+
+    void deferResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gSchedulerTrace->push_back(11);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void deferPeer(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        gSchedulerTrace->push_back(20);
+        ctx->pc = 0u;
+    }
+
+    void deferLeaf(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        gSchedulerTrace->push_back(21);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    // A peer that makes an ordinary call: a switch that is already over must not unwind it.
+    void deferPeerWithCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gSchedulerTrace->push_back(20);
+        setRegU32(*ctx, 31, K_DEFER_PEER_RESUME);
+        const bool returned = runtime->dispatchGuestBranch(rdram, ctx, K_DEFER_LEAF, K_DEFER_PEER, K_DEFER_PEER_RESUME,
+                                                           PS2Runtime::GuestBranchKind::DirectCall, "JAL");
+        gSchedulerTrace->push_back(returned ? 22 : 23);
+        ctx->pc = 0u;
+    }
+
 
     void schedulerPreemptLow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -532,6 +654,38 @@ namespace
         ctx->pc = 0u;
     }
 
+    constexpr uint32_t K_INIT_MAIN = 0x302000u;
+    constexpr uint32_t K_INIT_MAIN_RESUME = 0x302004u;
+    constexpr uint32_t K_INIT_PEER = 0x302010u;
+
+    // A game's boot thread: InitThread, start a priority 1 thread, then take turns with it.
+    void schedulerInitThenYield(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == K_INIT_MAIN)
+        {
+            gSchedulerTrace->push_back(1);
+            InitThread(rdram, ctx, runtime);
+            const int peer = runtime->eeScheduler().createThread(
+                EeThreadCreateParams{0u, K_INIT_PEER, 0x20000u, 0x800u, 0u, 1, 0u});
+            ctx->pc = K_INIT_MAIN_RESUME;
+            setRegU32(*ctx, 4, static_cast<uint32_t>(peer));
+            setRegU32(*ctx, 5, 0u);
+            StartThread(rdram, ctx, runtime);
+            setRegU32(*ctx, 4, 1u);
+            RotateThreadReadyQueue(rdram, ctx, runtime);
+            return;
+        }
+        gSchedulerTrace->push_back(11);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void schedulerInitPeer(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        gSchedulerTrace->push_back(20);
+        ctx->pc = 0u;
+    }
+
     struct TestEnv
     {
         std::vector<uint8_t> rdram;
@@ -543,6 +697,42 @@ namespace
             std::memset(&ctx, 0, sizeof(ctx));
         }
     };
+
+    // Thread A (starting at `entry`) and a peer of the same priority, with or without the `jr $ra; nop` pair after the
+    // stub's syscall in guest memory. The thread that makes the stub call is resumed at K_DEFER_RESUME.
+    std::vector<int> runDeferScenario(uint32_t entry,
+                                      PS2Runtime::RecompiledFunction entryFn,
+                                      PS2Runtime::RecompiledFunction resumeFn,
+                                      PS2Runtime::RecompiledFunction peerFn,
+                                      bool stubEndsInReturn)
+    {
+        TestEnv env;
+        std::vector<int> trace;
+        gSchedulerTrace = &trace;
+        if (stubEndsInReturn)
+        {
+            const uint32_t words[2] = {0x03E00008u, 0u};
+            std::memcpy(env.rdram.data() + K_DEFER_STUB_AFTER, words, sizeof(words));
+        }
+        env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+        env.runtime.registerFunction(entry, entryFn);
+        env.runtime.registerFunction(K_DEFER_RESUME, resumeFn);
+        env.runtime.registerFunction(K_DEFER_STUB, deferStub);
+        env.runtime.registerFunction(K_DEFER_STUB_AFTER, deferStub);
+        env.runtime.registerFunction(K_DEFER_PEER, peerFn);
+        env.runtime.registerFunction(K_DEFER_PEER_RESUME, peerFn);
+        env.runtime.registerFunction(K_DEFER_LEAF, deferLeaf);
+        env.ctx.pc = K_SCHED_MAIN;
+
+        EeScheduler &ee = env.runtime.eeScheduler();
+        ee.reset(env.rdram.data(), env.ctx);
+        const int first = ee.createThread(EeThreadCreateParams{0, entry, 0x20000u, 0x800u, 0, 5, 0});
+        const int second = ee.createThread(EeThreadCreateParams{0, K_DEFER_PEER, 0x21000u, 0x800u, 0, 5, 0});
+        ee.startThread(first, 0, env.ctx, false);
+        ee.startThread(second, 0, env.ctx, false);
+        ee.run();
+        return trace;
+    }
 }
 
 void register_ps2_runtime_kernel_tests()
@@ -628,6 +818,25 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(semaphore->maxCount, semaParam.max_count, "max_count must be decoded from offset 0x04");
             t.Equals(semaphore->attr, semaParam.attr, "semaphore attr must be decoded from offset 0x10");
             t.Equals(semaphore->option, semaParam.option, "semaphore option must be decoded from offset 0x14");
+        });
+
+        tc.Run("COP0 Count follows the EE cycle clock, accepts writes and wraps at 32 bits", [](TestCase &t)
+        {
+            // Game clocks (Rockstar's CTimer) divide Count deltas by 294912 cycles per millisecond; a frozen
+            // Count gives a time step of zero forever, so timed loading screens and fades never finish.
+            TestEnv env;
+            for (uint32_t &sample : gCountSamples)
+                sample = 0xDEADBEEFu;
+            env.runtime.registerFunction(K_COUNT_MAIN, countProbeMain);
+            env.ctx.pc = K_COUNT_MAIN;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.run();
+
+            t.Equals(gCountSamples[1] - gCountSamples[0], 1000u, "Count should advance by the cycles the guest was charged");
+            t.Equals(gCountSamples[2], 5000u, "MTC0 Count should reprogram the counter");
+            t.Equals(gCountSamples[3], 5100u, "Count should keep advancing from the written value");
+            t.Equals(gCountSamples[4], 0x10u, "Count should wrap around at 32 bits like the hardware register");
         });
 
         tc.Run("EE scheduler selects absolute priority then FIFO", [](TestCase &t)
@@ -746,6 +955,84 @@ void register_ps2_runtime_kernel_tests()
             const uint32_t callbackTop = env.runtime.reserveAsyncCallbackStack(0x4000u, 16u);
             t.IsTrue(callbackTop != 0u && callbackTop <= kStack,
                      "callback stacks must be carved below the main thread stack");
+        });
+
+        tc.Run("SetupHeap(-1) lets the heap reach the main thread stack, as on the console", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+
+            // Bully's crt0: SetupThread(gp, -1, 0x4000, ...), move sp, SetupHeap(_end, -1).
+            setRegU32(env.ctx, 4, 0x005E77F0u);
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            setRegU32(env.ctx, 6, 0x4000u);
+            t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime), "SetupThread should dispatch");
+            const uint32_t sp = ::getRegU32(&env.ctx, 2);
+            setRegU32(env.ctx, 29, sp);
+
+            setRegU32(env.ctx, 4, 0x00769400u);
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime), "SetupHeap should dispatch");
+            t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime), "EndOfHeap should dispatch");
+            t.Equals(::getRegU32(&env.ctx, 2), sp - 0x4000u,
+                     "the heap should end where the main thread stack begins");
+
+            // The game's memory manager takes these two pools back to back and does not check them.
+            t.IsTrue(env.runtime.guestMalloc(0x00D80000u) != 0u, "the first game pool should fit");
+            t.IsTrue(env.runtime.guestMalloc(0x00B09BE0u) != 0u, "the second game pool should fit");
+        });
+
+        tc.Run("SetupHeap(-1) stops below an explicitly placed main thread stack", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+
+            constexpr uint32_t kStack = 0x01FC0000u;
+            setRegU32(env.ctx, 4, 0x00BAE3F0u);
+            setRegU32(env.ctx, 5, kStack);
+            setRegU32(env.ctx, 6, 0x40000u);
+            t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime), "SetupThread should dispatch");
+            setRegU32(env.ctx, 29, ::getRegU32(&env.ctx, 2));
+
+            setRegU32(env.ctx, 4, 0x00C00000u);
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime), "SetupHeap should dispatch");
+            t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime), "EndOfHeap should dispatch");
+            t.Equals(::getRegU32(&env.ctx, 2), kStack, "the heap should end at the main thread stack");
+        });
+
+        tc.Run("guest memory owned by the runtime stays below 1 MB, out of the game's memory", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+            constexpr uint32_t kGameMemoryStart = 0x00100000u;
+
+            ps2_syscalls::GetThreadTLS(env.rdram.data(), &env.ctx, &env.runtime);
+            const uint32_t tls = ::getRegU32(&env.ctx, 2);
+            t.IsTrue(tls != 0u && tls < kGameMemoryStart, "thread TLS should live in the kernel area");
+
+            setRegU32(env.ctx, 4, 3u);
+            ps2_syscalls::QueryBootMode(env.rdram.data(), &env.ctx, &env.runtime);
+            const uint32_t bootMode = ::getRegU32(&env.ctx, 2);
+            t.IsTrue(bootMode != 0u && bootMode < kGameMemoryStart, "boot mode entries should live in the kernel area");
+
+            constexpr uint32_t kClient = 0x00300000u;
+            setRegU32(env.ctx, 4, kClient);
+            setRegU32(env.ctx, 5, 0x5BADC0DEu);
+            setRegU32(env.ctx, 6, 0u);
+            ps2_syscalls::SifBindRpc(env.rdram.data(), &env.ctx, nullptr);
+            uint32_t server = 0u;
+            std::memcpy(&server, env.rdram.data() + kClient + 0x24u, sizeof(server));
+            t.IsTrue(server != 0u && server < kGameMemoryStart, "RPC server descriptors should live in the kernel area");
+
+            const uint32_t callbackTop = env.runtime.reserveAsyncCallbackStack(0x4000u, 16u);
+            t.IsTrue(callbackTop != 0u && callbackTop < kGameMemoryStart, "callback stacks should live in the kernel area");
         });
 
         tc.Run("ChangeThreadPriority returns the previous priority", [](TestCase &t)
@@ -897,6 +1184,134 @@ void register_ps2_runtime_kernel_tests()
 
             const std::vector<int> expected{1, 10, 20, 11};
             t.IsTrue(trace == expected, "explicit rotation should move the current head behind its FIFO peer");
+        });
+
+        tc.Run("RotateThreadReadyQueue by the only thread of its priority returns to the caller", [](TestCase &t)
+        {
+            TestEnv env;
+            std::vector<int> trace;
+            gSchedulerTrace = &trace;
+            gSchedulerRotateCycles = 0u;
+            env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+            env.runtime.registerFunction(K_SCHED_A, schedulerRotateLone);
+            env.runtime.registerFunction(K_SCHED_A_RESUME, schedulerRotateAResume);
+            env.ctx.pc = K_SCHED_MAIN;
+
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            const int only = ee.createThread(EeThreadCreateParams{0, K_SCHED_A, 0x20000u, 0x800u, 0, 5, 0});
+            ee.startThread(only, 0, env.ctx, false);
+            ee.run();
+
+            const std::vector<int> expected{1, 10, 12, 11};
+            t.IsTrue(trace == expected, "nothing else can run, so the yield should not unwind to the dispatcher");
+            t.IsTrue(gSchedulerRotateCycles >= EeScheduler::kGuestDispatchCycles,
+                     "the skipped dispatch should still be charged to the guest clock");
+        });
+
+        tc.Run("a ready thread of a lower priority is not a peer of RotateThreadReadyQueue", [](TestCase &t)
+        {
+            TestEnv env;
+            std::vector<int> trace;
+            gSchedulerTrace = &trace;
+            gSchedulerRotateCycles = 0u;
+            env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+            env.runtime.registerFunction(K_SCHED_A, schedulerRotateLone);
+            env.runtime.registerFunction(K_SCHED_A_RESUME, schedulerRotateAResume);
+            env.runtime.registerFunction(K_SCHED_B, schedulerTraceB);
+            env.ctx.pc = K_SCHED_MAIN;
+
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            const int high = ee.createThread(EeThreadCreateParams{0, K_SCHED_A, 0x20000u, 0x800u, 0, 5, 0});
+            const int low = ee.createThread(EeThreadCreateParams{0, K_SCHED_B, 0x21000u, 0x800u, 0, 20, 0});
+            ee.startThread(high, 0, env.ctx, false);
+            ee.startThread(low, 0, env.ctx, false);
+            ee.run();
+
+            const std::vector<int> expected{1, 10, 12, 11};
+            t.IsTrue(trace == expected, "a yield cannot hand the CPU to a thread of a lower priority");
+        });
+
+        tc.Run("a lone RotateThreadReadyQueue hands over to the dispatcher when an event is pending", [](TestCase &t)
+        {
+            TestEnv env;
+            std::vector<int> trace;
+            gSchedulerTrace = &trace;
+            gSchedulerRotateCycles = 0u;
+            env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+            env.runtime.registerFunction(K_SCHED_A, schedulerRotateLoneWithEvent);
+            env.runtime.registerFunction(K_SCHED_A_RESUME, schedulerRotateAResume);
+            env.ctx.pc = K_SCHED_MAIN;
+
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            const int only = ee.createThread(EeThreadCreateParams{0, K_SCHED_A, 0x20000u, 0x800u, 0, 5, 0});
+            ee.startThread(only, 0, env.ctx, false);
+            ee.run();
+
+            const std::vector<int> expected{1, 10, 11};
+            t.IsTrue(trace == expected, "a pending event must reach the dispatcher before the thread goes on");
+        });
+
+        tc.Run("a thread switch in a syscall stub that only returns afterwards waits for the stub to return", [](TestCase &t)
+        {
+            const std::vector<int> trace = runDeferScenario(K_DEFER_CALLER, deferCaller, deferCaller, deferPeer, true);
+
+            const std::vector<int> expected{1, 10, 12, 20, 11};
+            t.IsTrue(trace == expected, "the stub should return to its caller, which unwinds with returns, before the peer runs");
+        });
+
+        tc.Run("a thread switch in a syscall that is not followed by jr ra still unwinds immediately", [](TestCase &t)
+        {
+            const std::vector<int> trace = runDeferScenario(K_DEFER_CALLER, deferCaller, deferCaller, deferPeer, false);
+
+            const std::vector<int> expected{1, 10, 20, 12, 11};
+            t.IsTrue(trace == expected, "code after the syscall must wait for the thread's next turn");
+        });
+
+        tc.Run("a switch left over from a stub the scheduler ran does not unwind the next thread's calls", [](TestCase &t)
+        {
+            const std::vector<int> trace =
+                runDeferScenario(K_DEFER_CALLER, deferTailJump, deferResume, deferPeerWithCall, true);
+
+            const std::vector<int> expected{1, 10, 12, 20, 21, 22, 11};
+            t.IsTrue(trace == expected, "an ordinary call of the next thread should return to its caller");
+        });
+
+        tc.Run("InitThread lets the boot thread take turns with priority 1 threads", [](TestCase &t)
+        {
+            TestEnv env;
+            std::vector<int> trace;
+            gSchedulerTrace = &trace;
+            env.runtime.registerFunction(K_INIT_MAIN, schedulerInitThenYield);
+            env.runtime.registerFunction(K_INIT_MAIN_RESUME, schedulerInitThenYield);
+            env.runtime.registerFunction(K_INIT_PEER, schedulerInitPeer);
+            env.ctx.pc = K_INIT_MAIN;
+
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.run();
+
+            const std::vector<int> expected{1, 20, 11};
+            t.IsTrue(trace == expected, "rotating priority 1 after InitThread should run the other priority 1 thread");
+        });
+
+        tc.Run("a repeated InitThread keeps the priority the game chose", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+
+            InitThread(env.rdram.data(), &env.ctx, &env.runtime);
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(EeScheduler::kMainThreadId));
+            setRegU32(env.ctx, 5, 30u);
+            ChangeThreadPriority(env.rdram.data(), &env.ctx, &env.runtime);
+            InitThread(env.rdram.data(), &env.ctx, &env.runtime);
+
+            t.Equals(ee.thread(EeScheduler::kMainThreadId)->currentPriority, 30,
+                     "a second InitThread should not undo a later ChangeThreadPriority");
         });
 
         tc.Run("starting a strictly higher-priority thread preempts immediately", [](TestCase &t)

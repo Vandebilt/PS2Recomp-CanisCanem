@@ -1,6 +1,7 @@
 #include "MiniTest.h"
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/instructions.h"
+#include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/types.h"
 #include "ps2_runtime_macros.h"
 
@@ -223,6 +224,160 @@ void register_ps2_float_semantics_tests()
             const std::string rsqrt = gen.translateInstruction(makeCop1S(COP1_S_RSQRT, 2, 3, 4));
             t.IsTrue(rsqrt.find("ctx->f[2] = FPU_RSQRT_S(ctx->f[3], ctx->f[4])") != std::string::npos,
                      "RSQRT.S should compute fs / sqrt(ft) but got: " + rsqrt);
+        });
+
+        tc.Run("FPU CVT.W.S truncates toward zero and saturates by sign", [](TestCase &t)
+        {
+            t.Equals(FPU_CVT_W_S(2.75f), 2, "2.75 should truncate to 2");
+            t.Equals(FPU_CVT_W_S(-2.75f), -2, "-2.75 should truncate to -2");
+            t.Equals(FPU_CVT_W_S(floatOf(0x4EFFFFFFu)), 2147483520, "the largest float below 2^31 should convert exactly");
+            t.Equals(FPU_CVT_W_S(floatOf(0x4F000000u)), INT32_MAX, "2^31 should saturate to the largest integer");
+            t.Equals(FPU_CVT_W_S(floatOf(0xCF800000u)), INT32_MIN, "-2^32 should saturate to the smallest integer");
+            t.Equals(FPU_CVT_W_S(floatOf(kPlusMax)), INT32_MAX, "+max should saturate to the largest integer");
+            t.Equals(FPU_CVT_W_S(floatOf(kMinusMax)), INT32_MIN, "-max should saturate to the smallest integer");
+        });
+
+        tc.Run("FPU compares order every PS2 value, including exponent 255", [](TestCase &t)
+        {
+            const float maxf = floatOf(kPlusMax);
+            t.IsTrue(FPU_C_OLT_S(floatOf(kTwoPow128), maxf), "2^128 < +max");
+            t.IsTrue(FPU_C_OLE_S(floatOf(0x4F000000u), maxf), "2^31 <= +max");
+            t.IsTrue(!FPU_C_OLE_S(maxf, 35.0f), "+max is not <= 35");
+            t.IsTrue(FPU_C_OLT_S(floatOf(kMinusMax), -1.0f), "-max < -1");
+            t.IsTrue(FPU_C_EQ_S(maxf, maxf), "+max == +max");
+            t.IsTrue(FPU_C_EQ_S(0.0f, -0.0f), "+0 == -0");
+            t.IsTrue(FPU_C_EQ_S(floatOf(0x00000001u), 0.0f), "an exponent-0 operand compares as zero");
+            t.IsTrue(FPU_C_LT_S(1.0f, 2.0f) && !FPU_C_LT_S(2.0f, 1.0f), "ordinary compares are unchanged");
+        });
+
+        tc.Run("FPU MIN.S and MAX.S pick by PS2 ordering", [](TestCase &t)
+        {
+            const float maxf = floatOf(kPlusMax), minf = floatOf(kMinusMax);
+            t.Equals(bitsOf(FPU_MIN_S(maxf, 35.0f)), bitsOf(35.0f), "min(+max, 35) should be 35");
+            t.Equals(bitsOf(FPU_MIN_S(35.0f, maxf)), bitsOf(35.0f), "min(35, +max) should be 35");
+            t.Equals(bitsOf(FPU_MAX_S(minf, 0.0f)), bitsOf(0.0f), "max(-max, 0) should be 0");
+            t.Equals(bitsOf(FPU_MAX_S(0.0f, maxf)), kPlusMax, "max(0, +max) should be +max");
+            t.Equals(bitsOf(FPU_MIN_S(-2.0f, -3.0f)), bitsOf(-3.0f), "min(-2, -3) should be -3");
+            t.Equals(bitsOf(FPU_MAX_S(-0.0f, 0.0f)), 0x00000000u, "+0 is above -0");
+        });
+
+        tc.Run("VU divide and square roots follow the VU interpreter", [](TestCase &t)
+        {
+            t.Equals(bitsOf(PS2_VU_QDIV(6.0f, 3.0f)), bitsOf(2.0f), "ordinary division");
+            t.Equals(bitsOf(PS2_VU_QDIV(1.0f, 0.0f)), 0x7F7FFFFFu, "1/+0 should be +max");
+            t.Equals(bitsOf(PS2_VU_QDIV(-1.0f, 0.0f)), 0xFF7FFFFFu, "-1/+0 should be -max");
+            t.Equals(bitsOf(PS2_VU_QDIV(1.0f, -0.0f)), 0xFF7FFFFFu, "1/-0 should be -max");
+            t.Equals(bitsOf(PS2_VU_QSQRT(-16.0f)), bitsOf(4.0f), "SQRT takes the magnitude");
+            t.Equals(bitsOf(PS2_VU_QRSQRT(2.0f, 16.0f)), bitsOf(0.5f), "RSQRT is fs / sqrt(ft)");
+            t.Equals(bitsOf(PS2_VU_QRSQRT(2.0f, -16.0f)), bitsOf(0.5f), "RSQRT takes the magnitude of ft");
+            t.Equals(bitsOf(PS2_VU_QRSQRT(-2.0f, 0.0f)), 0xFF7FFFFFu, "x / sqrt(0) should be max with the sign of fs");
+        });
+
+        tc.Run("VCLIP flags each side of the +-|w| planes", [](TestCase &t)
+        {
+            // Bits: +x -x +y -y +z -z, as in the VU interpreter.
+            const __m128 point = _mm_set_ps(1.0f, 0.5f, -2.0f, 2.0f); // w z y x
+            t.Equals(PS2_VU_CLIP(point, 1.0f), 0x09u, "x above +w and y below -w");
+            t.Equals(PS2_VU_CLIP(point, -1.0f), 0x09u, "the sign of w is ignored");
+            const __m128 behind = _mm_set_ps(1.0f, -3.0f, 0.0f, -3.0f);
+            t.Equals(PS2_VU_CLIP(behind, 1.0f), 0x22u, "x and z below -w");
+
+            CodeGenerator gen({}, {});
+            const R5900Decoder decoder;
+            const std::string clip = gen.translateInstruction(decoder.decodeInstruction(0x100000, 0x4BC129FFu, false)); // vclipw.xyz $vf5, $vf1w
+            t.IsTrue(clip.find("PS2_VU_CLIP(ctx->vu0_vf[5], ") != std::string::npos &&
+                         clip.find("ctx->vu0_vf[1]") != std::string::npos,
+                     "VCLIP should use the shared clip helper, got: " + clip);
+        });
+
+        tc.Run("PEXEW and PROT3W move the right words", [](TestCase &t)
+        {
+            const __m128i words = _mm_set_epi32(3, 2, 1, 0); // word n holds n
+            const auto word = [](__m128i v, int lane)
+            {
+                alignas(16) int lanes[4];
+                _mm_store_si128(reinterpret_cast<__m128i *>(lanes), v);
+                return lanes[lane];
+            };
+            const int pexew[4] = {2, 1, 0, 3}, prot3w[4] = {1, 2, 0, 3};
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                t.Equals(word(PS2_PEXEW(words), lane), pexew[lane], "PEXEW exchanges words 0 and 2");
+                t.Equals(word(PS2_PROT3W(words), lane), prot3w[lane], "PROT3W rotates words 0..2 and keeps word 3");
+            }
+        });
+
+        tc.Run("PEXEH, PEXCH and PEXCW move the right lanes", [](TestCase &t)
+        {
+            // Halfword n of the register holds n, so 0..3 is the low doubleword and 4..7 the high one.
+            const __m128i halves = _mm_set_epi16(7, 6, 5, 4, 3, 2, 1, 0);
+            const auto half = [](__m128i v, int lane)
+            {
+                alignas(16) int16_t lanes[8];
+                _mm_store_si128(reinterpret_cast<__m128i *>(lanes), v);
+                return static_cast<int>(lanes[lane]);
+            };
+            // PEXEH exchanges the even halfwords (0 and 2) and PEXCH the center ones (1 and 2) of each doubleword.
+            const int pexeh[8] = {2, 1, 0, 3, 6, 5, 4, 7};
+            const int pexch[8] = {0, 2, 1, 3, 4, 6, 5, 7};
+            for (int lane = 0; lane < 8; ++lane)
+            {
+                t.Equals(half(PS2_PEXEH(halves), lane), pexeh[lane], "PEXEH exchanges halfwords 0 and 2 of each doubleword");
+                t.Equals(half(PS2_PEXCH(halves), lane), pexch[lane], "PEXCH exchanges halfwords 1 and 2 of each doubleword");
+            }
+
+            const __m128i words = _mm_set_epi32(3, 2, 1, 0); // word n holds n
+            alignas(16) int lanes[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(lanes), PS2_PEXCW(words));
+            const int pexcw[4] = {0, 2, 1, 3}; // the center words 1 and 2 trade places
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                t.Equals(lanes[lane], pexcw[lane], "PEXCW exchanges words 1 and 2");
+            }
+        });
+
+        tc.Run("PEXEH, PEXCH and PEXCW translate to the PS2 helpers", [](TestCase &t)
+        {
+            CodeGenerator gen({}, {});
+            const R5900Decoder decoder;
+            const auto translate = [&](uint32_t raw)
+            { return gen.translateInstruction(decoder.decodeInstruction(0x100000, raw, false)); };
+            const auto contains = [](const std::string &code, const char *text)
+            { return code.find(text) != std::string::npos; };
+
+            const std::string pexeh = translate(0x70021E89u); // pexeh $v1, $v0
+            t.IsTrue(contains(pexeh, "SET_GPR_VEC(ctx, 3, PS2_PEXEH(GPR_VEC(ctx, 2)))"), "PEXEH got: " + pexeh);
+            const std::string pexch = translate(0x70021EA9u); // pexch $v1, $v0
+            t.IsTrue(contains(pexch, "SET_GPR_VEC(ctx, 3, PS2_PEXCH(GPR_VEC(ctx, 2)))"), "PEXCH got: " + pexch);
+            const std::string pexcw = translate(0x70021FA9u); // pexcw $v1, $v0
+            t.IsTrue(contains(pexcw, "SET_GPR_VEC(ctx, 3, PS2_PEXCW(GPR_VEC(ctx, 2)))"), "PEXCW got: " + pexcw);
+        });
+
+        tc.Run("MIN.S, MAX.S, VU roots and PROT3W translate to the PS2 helpers", [](TestCase &t)
+        {
+            CodeGenerator gen({}, {});
+            const R5900Decoder decoder;
+            const auto translate = [&](uint32_t raw)
+            { return gen.translateInstruction(decoder.decodeInstruction(0x100000, raw, false)); };
+            const auto contains = [](const std::string &code, const char *text)
+            { return code.find(text) != std::string::npos; };
+
+            const std::string minS = gen.translateInstruction(makeCop1S(COP1_S_MIN, 2, 3, 4));
+            t.IsTrue(contains(minS, "ctx->f[2] = FPU_MIN_S(ctx->f[3], ctx->f[4])"), "MIN.S got: " + minS);
+            const std::string maxS = gen.translateInstruction(makeCop1S(COP1_S_MAX, 2, 3, 4));
+            t.IsTrue(contains(maxS, "ctx->f[2] = FPU_MAX_S(ctx->f[3], ctx->f[4])"), "MAX.S got: " + maxS);
+
+            const std::string div = translate(0x4A0E63BCu); // vdiv Q, $vf12x, $vf14x
+            t.IsTrue(contains(div, "ctx->vu0_q = PS2_VU_QDIV(fs, ft)"), "VDIV got: " + div);
+            const std::string sqrt = translate(0x4A0103BDu); // vsqrt Q, $vf1x
+            t.IsTrue(contains(sqrt, "ctx->vu0_q = PS2_VU_QSQRT(ft)"), "VSQRT got: " + sqrt);
+            const std::string rsqrt = translate(0x4AC32BBEu); // vrsqrt Q, $vf5z, $vf3y
+            t.IsTrue(contains(rsqrt, "ctx->vu0_q = PS2_VU_QRSQRT(fs, ft)") &&
+                         contains(rsqrt, "_mm_shuffle_ps(ctx->vu0_vf[5], ctx->vu0_vf[5], _MM_SHUFFLE(0,0,0,2))") &&
+                         contains(rsqrt, "_mm_shuffle_ps(ctx->vu0_vf[3], ctx->vu0_vf[3], _MM_SHUFFLE(0,0,0,1))"),
+                     "VRSQRT should divide fs by sqrt(ft), got: " + rsqrt);
+            const std::string rotate = translate(0x700217C9u); // prot3w $v0, $v0
+            t.IsTrue(contains(rotate, "PS2_PROT3W(GPR_VEC(ctx, 2))"), "PROT3W got: " + rotate);
         });
     });
 }

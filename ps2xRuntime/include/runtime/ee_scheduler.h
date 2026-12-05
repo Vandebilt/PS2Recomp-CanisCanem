@@ -271,6 +271,8 @@ public:
     // in its scheduler than in IRX code. One IOP time slice (256 IOP cycles) per batch keeps the
     // processors within a few microseconds of each other.
     static constexpr uint64_t kIopBatchEeCycles = 2048ull;
+    // EE timer / IPU time is applied in batches of this many EE cycles (and wherever the exact value matters).
+    static constexpr uint64_t kTimerBatchCycles = 256ull;
 
     explicit EeScheduler(PS2Runtime &runtime);
     ~EeScheduler();
@@ -283,8 +285,35 @@ public:
     void requestStop();
     void postEvent(EeEvent event);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // Fast form of checkpointDue for the usual case where nothing has to happen: the cycles are only added to
+    // the counters and every limit checkpointDue looks at is still ahead. Returns true when the cycles were
+    // applied and the guest may go on. Returns false without changing anything when checkpointDue must run
+    // (with the same cycles) instead.
+    [[nodiscard]] bool tryQuickCheckpoint(uint32_t cycles) noexcept
+    {
+        const uint64_t elapsed = cycles != 0u ? cycles : 1u;
+        const uint64_t eeCycle = m_eeCycle + elapsed;
+        const uint64_t timerPending = m_timerPendingCycles + elapsed;
+        const uint64_t iopPending = m_iopPendingEeCycles + elapsed;
+        if (timerPending >= kTimerBatchCycles || iopPending >= kIopBatchEeCycles || eeCycle >= m_sliceEndCycle ||
+            m_checkpointPending.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (nextEventCycle != 0u && eeCycle >= nextEventCycle)
+        {
+            return false;
+        }
+        m_eeCycle = eeCycle;
+        m_timerPendingCycles = timerPending;
+        m_iopPendingEeCycles = iopPending;
+        return true;
+    }
     // Advances EE time and runs the IOP up to it immediately.
     void accountCycles(uint32_t cycles) noexcept;
+    // EE cycles elapsed since reset: the clock behind vblank, the EE timers and COP0 Count.
+    [[nodiscard]] uint64_t eeCycle() const noexcept { return m_eeCycle; }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -377,6 +406,7 @@ private:
     void assertExecutor() const;
     void advanceGuestCycles(uint32_t cycles) noexcept;
     void flushIopCycles() noexcept;
+    void flushEeTimers() noexcept;
     [[nodiscard]] int allocateThreadId();
     GuestThread &acquireInvocationThread();
     void enqueueReady(GuestThread &thread, bool front = false);
@@ -434,6 +464,7 @@ private:
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
     uint64_t m_iopPendingEeCycles = 0;
+    uint64_t m_timerPendingCycles = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};

@@ -181,9 +181,20 @@ namespace ps2_syscalls
         setReturnS32(ctx, KE_OK);
     }
 
-    void InitThread(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    void InitThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        EeScheduler &ee = scheduler(rdram, ctx, runtime);
         setReturnS32(ctx, EeScheduler::kMainThreadId);
+        // The libkernel function this replaces ends with ChangeThreadPriority(GetThreadId(), 1), below its
+        // manager thread at priority 0; games rely on it to take turns with their own priority 1 threads.
+        // Only the boot priority changes, so calling it again keeps whatever the game has chosen since.
+        const GuestThread *self = ee.thread(ee.currentThreadId());
+        if (self != nullptr && self->currentPriority == 0)
+        {
+            int oldPriority = 0;
+            ee.changePriority(0, 1, false, oldPriority);
+            ee.transferIfRequested(false);
+        }
     }
 
     void CreateThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

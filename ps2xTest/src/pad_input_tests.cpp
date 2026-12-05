@@ -2,6 +2,7 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "Stubs/Helpers/PadKeyboard.h"
 
 #include <cstring>
 #include <vector>
@@ -92,6 +93,18 @@ void register_pad_input_tests()
 
             ps2_stubs::clearPadOverrideState();
             closePadPort(ctx, rdram);
+        });
+
+        tc.Run("keyboard keys stand in for an analog stick axis: centred, saturated, or limited to a walk", [](TestCase &t)
+               {
+            using ps2_stubs::padKeyboardAxis;
+            t.Equals(padKeyboardAxis(false, false, false), 0.0f, "no key keeps the stick centred");
+            t.Equals(padKeyboardAxis(false, true, false), 1.0f, "the positive key pushes the stick all the way");
+            t.Equals(padKeyboardAxis(true, false, false), -1.0f, "the negative key pushes the stick the other way");
+            t.Equals(padKeyboardAxis(true, true, false), 0.0f, "opposite keys cancel out");
+            t.Equals(padKeyboardAxis(false, true, true), 0.5f, "the walk modifier halves the positive deflection");
+            t.Equals(padKeyboardAxis(true, false, true), -0.5f, "the walk modifier halves the negative deflection");
+            t.Equals(padKeyboardAxis(false, false, true), 0.0f, "the walk modifier alone does not move the stick");
         });
 
         tc.Run("scePad2 sockets read host input in libpad2's headerless layout", [](TestCase &t)

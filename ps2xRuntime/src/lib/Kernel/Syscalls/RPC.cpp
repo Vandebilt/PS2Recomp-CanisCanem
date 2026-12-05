@@ -339,6 +339,30 @@ namespace ps2_syscalls
         setReturnS32(ctx, 0);
     }
 
+    bool callEmulatedIopRpc(uint8_t *rdram,
+                            R5900Context *ctx,
+                            PS2Runtime *runtime,
+                            uint32_t sid,
+                            uint32_t function,
+                            uint32_t sendAddress,
+                            uint32_t sendSize,
+                            uint32_t receiveAddress,
+                            uint32_t receiveSize)
+    {
+        if (!PS2IopTransport::hasEmulatedRpcServer(runtime, sid))
+        {
+            return false;
+        }
+
+        std::lock_guard<std::recursive_mutex> rpcCallLock(g_sif_call_rpc_mutex);
+        ps2x::iop::RpcRequest request{};
+        request.sid = sid;
+        request.function = function;
+        request.send = {sendAddress, sendSize};
+        request.receive = {receiveAddress, receiveSize};
+        return PS2IopTransport::handleRpc(runtime, rdram, ctx, std::move(request)).handled;
+    }
+
     void SifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         std::lock_guard<std::recursive_mutex> rpcCallLock(g_sif_call_rpc_mutex);

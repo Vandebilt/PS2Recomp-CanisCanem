@@ -2,6 +2,7 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "runtime/ee_scheduler.h"
+#include "VBlankPacing.h"
 
 #include <atomic>
 #include <chrono>
@@ -523,6 +524,30 @@ void register_ps2_runtime_interrupt_tests()
             t.Equals(g_resumedResult, 0, "the first VBlank field should return even-field parity");
             t.Equals(g_vsyncCsr & 0x2000ull, 0x2000ull,
                      "the first VBlank should publish GS CSR.FIELD before resuming guest code");
+        });
+
+        tc.Run("vblank host deadlines follow a late vblank so a host slower than real time never sleeps", [](TestCase &t)
+        {
+            using namespace std::chrono;
+            const auto now = steady_clock::now();
+
+            // On time: the next deadline stays a period ahead, which is what caps a fast host at real time.
+            t.IsTrue(ee_pacing::vblankHostBase(now, now) == now, "an on-time vblank chains from its own deadline");
+            t.IsTrue(ee_pacing::vblankHostBase(now, now + ee_pacing::kVBlankPeriod) == now + ee_pacing::kVBlankPeriod,
+                     "an early vblank chains from its own deadline");
+
+            // Two periods late is still inside the allowed lag: re-anchoring to now would put the next deadline a
+            // whole period ahead of a guest that is already behind, and it would sleep it out when it idles.
+            const auto twoLate = now - 2 * ee_pacing::kVBlankPeriod;
+            const auto lateBase = ee_pacing::vblankHostBase(now, twoLate);
+            t.IsTrue(lateBase == twoLate, "a vblank two periods late chains from the missed deadline");
+            t.IsTrue(lateBase + ee_pacing::kVBlankPeriod <= now, "the next deadline of a late vblank is not in the future");
+
+            // A long stall must not become a long burst of unthrottled frames afterwards.
+            const auto longAgo = now - seconds(10);
+            const auto cappedBase = ee_pacing::vblankHostBase(now, longAgo);
+            t.IsTrue(cappedBase == now - ee_pacing::kMaxVBlankLag, "a vblank far behind restarts at the maximum lag");
+            t.IsTrue(cappedBase + ee_pacing::kVBlankPeriod <= now, "the next deadline after a long stall is not in the future");
         });
 
         tc.Run("VBlank IRQ invocation completes before the resumed base context", [](TestCase &t)

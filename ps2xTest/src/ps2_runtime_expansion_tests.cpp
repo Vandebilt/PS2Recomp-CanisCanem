@@ -16,6 +16,7 @@
 #include "Stubs/Audio.h"
 #include "Stubs/GS.h"
 #include "Stubs/VU.h"
+#include "LargeStackThread.h"
 
 #include <atomic>
 #include <cstdint>
@@ -173,6 +174,120 @@ namespace
         gGuestJumpTargetCount.fetch_add(1u, std::memory_order_relaxed);
     }
 
+    // Miniatures of generated code that check how dispatchGuestBranch treats a callee which an EE
+    // checkpoint unwound while $pc still equals the callee's own entry address. A function that was
+    // deferred at its entry has not returned: it must be resumed by the scheduler, not skipped.
+    constexpr uint32_t kUnwindCallerPc = 0x00162000u;
+    constexpr uint32_t kUnwindCallerResumePc = 0x00162010u;
+    constexpr uint32_t kUnwindRecursivePc = 0x00162100u;
+    constexpr uint32_t kUnwindRecursiveResumePc = 0x00162110u;
+    constexpr uint32_t kUnwindEntryLoopPc = 0x00162200u;
+    constexpr uint32_t kUnwindInitialSp = 0x001F0000u;
+    constexpr uint32_t kUnwindFrameBytes = 0x10u;
+    constexpr uint32_t kUnwindMaxDepth = 3u;
+    constexpr uint32_t kUnwindLoopIterations = 3u;
+
+    std::vector<int> gUnwindTrace;
+    uint32_t gUnwindDepth = 0u;
+    uint32_t gUnwindCallerTarget = 0u;
+    uint32_t gUnwindSpAtCallerResume = 0u;
+    uint32_t gUnwindV0AtCallerResume = 0u;
+
+    void postUnwindCheckpoint(PS2Runtime *runtime)
+    {
+        // Any pending event makes the next EE safe point answer "unwind now", like a timer or vblank.
+        runtime->postEeEvent(EeEvent{EeEventType::Dmac, 0u, 0u});
+    }
+
+    // Generated shape of "call target, then continue": $ra points at the resume entry, a deferred
+    // call leaves the callee entry in $pc, and the same body also serves the resume address.
+    void testUnwindCaller(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != kUnwindCallerResumePc)
+        {
+            gUnwindTrace.push_back(100);
+            setRegU32(*ctx, 31, kUnwindCallerResumePc);
+            ctx->pc = gUnwindCallerTarget;
+            if (!runtime->dispatchGuestBranch(rdram, ctx, gUnwindCallerTarget, kUnwindCallerPc,
+                                              kUnwindCallerResumePc,
+                                              PS2Runtime::GuestBranchKind::DirectCall, "JAL"))
+            {
+                return;
+            }
+            ctx->pc = kUnwindCallerResumePc;
+        }
+
+        gUnwindTrace.push_back(101);
+        gUnwindSpAtCallerResume = ::getRegU32(ctx, 29);
+        gUnwindV0AtCallerResume = ::getRegU32(ctx, 2);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    // Non-leaf routine that calls itself: saves $ra in a frame, recurses through dispatchGuestBranch
+    // and finishes at the resume address once the scheduler re-dispatches an unwound nested call.
+    void testUnwindRecursiveCallee(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != kUnwindRecursiveResumePc)
+        {
+            const uint32_t frameSp = ::getRegU32(ctx, 29) - kUnwindFrameBytes;
+            const uint32_t savedRa = ::getRegU32(ctx, 31);
+            setRegU32(*ctx, 29, frameSp);
+            std::memcpy(rdram + frameSp, &savedRa, sizeof(savedRa));
+            ++gUnwindDepth;
+            gUnwindTrace.push_back(static_cast<int>(gUnwindDepth));
+
+            if (gUnwindDepth < kUnwindMaxDepth)
+            {
+                if (gUnwindDepth == 1u)
+                {
+                    postUnwindCheckpoint(runtime);
+                }
+                setRegU32(*ctx, 31, kUnwindRecursiveResumePc);
+                ctx->pc = kUnwindRecursivePc;
+                if (!runtime->dispatchGuestBranch(rdram, ctx, kUnwindRecursivePc, kUnwindRecursivePc + 8u,
+                                                  kUnwindRecursiveResumePc,
+                                                  PS2Runtime::GuestBranchKind::IndirectCall, "JALR"))
+                {
+                    return;
+                }
+            }
+        }
+
+        const uint32_t frameSp = ::getRegU32(ctx, 29);
+        uint32_t returnPc = 0u;
+        std::memcpy(&returnPc, rdram + frameSp, sizeof(returnPc));
+        setRegU32(*ctx, 29, frameSp + kUnwindFrameBytes);
+        gUnwindTrace.push_back(-static_cast<int>(gUnwindDepth));
+        --gUnwindDepth;
+        ctx->pc = returnPc;
+    }
+
+    // Leaf routine whose loop head is its own entry (no prologue). The back edge stores the entry in
+    // $pc and unwinds when a checkpoint is due, exactly like generated loop back edges.
+    void testUnwindEntryLoopCallee(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        for (;;)
+        {
+            const uint32_t v0 = ::getRegU32(ctx, 2) + 1u;
+            setRegU32(*ctx, 2, v0);
+            if (v0 >= kUnwindLoopIterations)
+            {
+                break;
+            }
+            if (v0 == 1u)
+            {
+                postUnwindCheckpoint(runtime);
+            }
+            ctx->pc = kUnwindEntryLoopPc;
+            if (runtime->eeCheckpointDue())
+            {
+                return;
+            }
+        }
+        ctx->pc = ::getRegU32(ctx, 31);
+    }
+
     std::atomic<uint32_t> gMpegStreamCallbackCount{0u};
     std::atomic<uint32_t> gMpegStreamCallbackMpeg{0u};
     std::atomic<uint32_t> gMpegStreamCallbackType{0u};
@@ -307,6 +422,97 @@ namespace
         gMpegStreamCallbackCount.fetch_add(1u, std::memory_order_acq_rel);
         ctx->pc = 0u;
         runtime->requestStop();
+    }
+
+    // sceMpegDemuxPssRing called by a guest thread, with an audio stream callback that can refuse its packet. The game
+    // thread offers the same stream three times: the callback refuses, the demuxer is asked again at once, and after the
+    // retry interval the callback accepts.
+    constexpr uint32_t kMpegAudioHandle = 0x00123400u;
+    constexpr uint32_t kMpegAudioStream = 0x00128000u;
+    constexpr uint32_t kMpegAudioMainPc = 0x00125200u;
+    constexpr uint32_t kMpegAudioResume1Pc = 0x00125210u;
+    constexpr uint32_t kMpegAudioResume2Pc = 0x00125220u;
+    constexpr uint32_t kMpegAudioResume3Pc = 0x00125230u;
+    constexpr uint32_t kMpegAudioCallbackPc = 0x00124100u;
+    constexpr uint32_t kMpegAudioVideoCallbackPc = 0x00124110u;
+
+    struct MpegAudioProbe
+    {
+        bool accepts = false;
+        bool acceptOnThirdOffer = true;
+        uint32_t acceptFirstCalls = 0u;
+        uint32_t audioCallbacks = 0u;
+        uint32_t videoCallbacks = 0u;
+        uint32_t streamSize = 0u;
+        uint32_t offered = 0u;
+        uint32_t consumed[3] = {};
+        uint32_t audioCallbacksAfter[3] = {};
+        uint32_t videoCallbacksAfter[3] = {};
+        uint32_t cyclesBeforeThirdOffer = 0u;
+    };
+    MpegAudioProbe gMpegAudioProbe;
+
+    void testMpegAudioOffer(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t offset, uint32_t resumePc)
+    {
+        setRegU32(*ctx, 4, kMpegAudioHandle);
+        setRegU32(*ctx, 5, kMpegAudioStream + offset);
+        setRegU32(*ctx, 6, gMpegAudioProbe.streamSize - offset);
+        setRegU32(*ctx, 7, kMpegAudioStream);
+        setRegU32(*ctx, 8, gMpegAudioProbe.streamSize);
+        ctx->pc = resumePc;
+        ps2_stubs::sceMpegDemuxPssRing(rdram, ctx, runtime);
+    }
+
+    void testMpegAudioRecord(const R5900Context *ctx, uint32_t index)
+    {
+        gMpegAudioProbe.consumed[index] = ::getRegU32(ctx, 2);
+        gMpegAudioProbe.audioCallbacksAfter[index] = gMpegAudioProbe.audioCallbacks;
+        gMpegAudioProbe.videoCallbacksAfter[index] = gMpegAudioProbe.videoCallbacks;
+    }
+
+    void testMpegAudioMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        testMpegAudioOffer(rdram, ctx, runtime, 0u, kMpegAudioResume1Pc);
+    }
+
+    void testMpegAudioResume1(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        testMpegAudioRecord(ctx, 0u);
+        gMpegAudioProbe.offered = gMpegAudioProbe.consumed[0];
+        testMpegAudioOffer(rdram, ctx, runtime, gMpegAudioProbe.offered, kMpegAudioResume2Pc);
+    }
+
+    void testMpegAudioResume2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        testMpegAudioRecord(ctx, 1u);
+        gMpegAudioProbe.offered += gMpegAudioProbe.consumed[1];
+        if (gMpegAudioProbe.cyclesBeforeThirdOffer != 0u)
+        {
+            runtime->eeScheduler().accountCycles(gMpegAudioProbe.cyclesBeforeThirdOffer);
+        }
+        gMpegAudioProbe.accepts = gMpegAudioProbe.acceptOnThirdOffer;
+        testMpegAudioOffer(rdram, ctx, runtime, gMpegAudioProbe.offered, kMpegAudioResume3Pc);
+    }
+
+    void testMpegAudioResume3(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        testMpegAudioRecord(ctx, 2u);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void testMpegAudioCallback(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        ++gMpegAudioProbe.audioCallbacks;
+        const bool accept = gMpegAudioProbe.accepts || gMpegAudioProbe.audioCallbacks <= gMpegAudioProbe.acceptFirstCalls;
+        setRegU32(*ctx, 2, accept ? 1u : 0u);
+        ctx->pc = 0u;
+    }
+
+    void testMpegAudioVideoCallback(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        ++gMpegAudioProbe.videoCallbacks;
+        ctx->pc = 0u;
     }
 
 }
@@ -505,6 +711,88 @@ void register_ps2_runtime_expansion_tests()
                      "the unresolved target should remain visible to the dispatcher");
             t.IsFalse(runtime.isStopRequested(),
                       "ContinueToTarget should remain a non-stopping debug policy");
+        });
+
+        tc.Run("dispatchGuestBranch resumes a self-recursive callee unwound at its own entry", [](TestCase &t)
+        {
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            PS2Runtime runtime;
+            runtime.registerFunction(kUnwindCallerPc, &testUnwindCaller);
+            runtime.registerFunction(kUnwindCallerResumePc, &testUnwindCaller);
+            runtime.registerFunction(kUnwindRecursivePc, &testUnwindRecursiveCallee);
+            runtime.registerFunction(kUnwindRecursiveResumePc, &testUnwindRecursiveCallee);
+
+            gUnwindTrace.clear();
+            gUnwindDepth = 0u;
+            gUnwindCallerTarget = kUnwindRecursivePc;
+            gUnwindSpAtCallerResume = 0u;
+            gUnwindV0AtCallerResume = 0u;
+
+            R5900Context mainContext{};
+            mainContext.pc = kUnwindCallerPc;
+            setRegU32(mainContext, 29, kUnwindInitialSp);
+            runtime.eeScheduler().reset(rdram.data(), mainContext);
+            runtime.eeScheduler().run();
+
+            const std::vector<int> expected{100, 1, 2, 3, -3, -2, -1, 101};
+            t.IsTrue(gUnwindTrace == expected,
+                     "the caller must only continue after every recursion level has finished and popped its frame");
+            t.Equals(gUnwindSpAtCallerResume, kUnwindInitialSp,
+                     "the caller must resume with the stack pointer it had before the call");
+        });
+
+        tc.Run("dispatchGuestBranch resumes a loop callee unwound at its own entry", [](TestCase &t)
+        {
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            PS2Runtime runtime;
+            runtime.registerFunction(kUnwindCallerPc, &testUnwindCaller);
+            runtime.registerFunction(kUnwindCallerResumePc, &testUnwindCaller);
+            runtime.registerFunction(kUnwindEntryLoopPc, &testUnwindEntryLoopCallee);
+
+            gUnwindTrace.clear();
+            gUnwindCallerTarget = kUnwindEntryLoopPc;
+            gUnwindSpAtCallerResume = 0u;
+            gUnwindV0AtCallerResume = 0u;
+
+            R5900Context mainContext{};
+            mainContext.pc = kUnwindCallerPc;
+            setRegU32(mainContext, 29, kUnwindInitialSp);
+            runtime.eeScheduler().reset(rdram.data(), mainContext);
+            runtime.eeScheduler().run();
+
+            const std::vector<int> expected{100, 101};
+            t.IsTrue(gUnwindTrace == expected,
+                     "the caller must continue exactly once, after the loop callee has finished");
+            t.Equals(gUnwindV0AtCallerResume, kUnwindLoopIterations,
+                     "the loop callee must complete every iteration before the caller continues");
+        });
+
+        tc.Run("LargeStackThread runs host recursion far deeper than a default thread stack allows", [](TestCase &t)
+        {
+            struct Deep
+            {
+                // Each frame keeps 8 KB alive across the recursive call so the compiler cannot flatten it.
+                static uint64_t recurse(uint32_t depth)
+                {
+                    volatile uint8_t frame[8192];
+                    frame[0] = static_cast<uint8_t>(depth);
+                    frame[sizeof(frame) - 1u] = static_cast<uint8_t>(depth >> 8u);
+                    const uint64_t below = depth == 0u ? 0u : recurse(depth - 1u);
+                    return below + frame[0] + frame[sizeof(frame) - 1u] + 1u;
+                }
+            };
+
+            constexpr uint32_t kDepth = 4096u; // ~32 MB of host stack, far past the 1 MB Windows default.
+            uint64_t result = 0u;
+            LargeStackThread worker(64u * 1024u * 1024u, [&]() { result = Deep::recurse(kDepth); });
+            t.IsTrue(worker.joinable(), "a started worker should be joinable");
+            worker.join();
+            t.IsTrue(!worker.joinable(), "a joined worker should no longer be joinable");
+
+            uint64_t expected = 0u;
+            for (uint32_t depth = 0u; depth <= kDepth; ++depth)
+                expected += static_cast<uint8_t>(depth) + static_cast<uint8_t>(depth >> 8u) + 1u;
+            t.Equals(result, expected, "the deep recursion should complete on the large stack");
         });
 
         tc.Run("MPEG init and callback stubs return success instead of TODO errors", [](TestCase &t)
@@ -746,6 +1034,204 @@ void register_ps2_runtime_expansion_tests()
             runtime.requestStop();
         });
 
+        // libmpeg stops demuxing at a packet whose stream callback answers 0 and the game offers the same bytes again once
+        // it has made room. Bully's audio ring only drains in real time, so a demuxer that takes everything regardless
+        // throws away more than half of the soundtrack. The stream is one video packet, a number of audio packets and
+        // another video packet, offered three times: at once, again at once, and after some EE time has passed.
+        struct MpegAudioScenario
+        {
+            uint32_t audioPackets = 1u;
+            uint32_t acceptFirstCalls = 0u;
+            bool acceptOnThirdOffer = true;
+            uint32_t cyclesBeforeThirdOffer = 0u;
+        };
+        struct MpegAudioLayout
+        {
+            uint32_t beforeRefused = 0u; // bytes up to the audio packet the callback refuses first
+            uint32_t fromRefused = 0u;   // bytes from that packet to the end of the stream
+        };
+        const auto runMpegAudioDemux = [](const MpegAudioScenario &scenario)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            gMpegAudioProbe = MpegAudioProbe{};
+
+            const auto pesPacket = [](uint8_t streamId, const std::vector<uint8_t> &payload)
+            {
+                const uint16_t packetLen = static_cast<uint16_t>(payload.size() + 3u);
+                std::vector<uint8_t> packet = {
+                    0x00u, 0x00u, 0x01u, streamId,
+                    static_cast<uint8_t>(packetLen >> 8u),
+                    static_cast<uint8_t>(packetLen & 0xFFu),
+                    0x80u, 0x00u, 0x00u};
+                packet.insert(packet.end(), payload.begin(), payload.end());
+                return packet;
+            };
+            const std::vector<uint8_t> videoPayload = {0x00u, 0x00u, 0x01u, 0xB3u, 0x14u, 0x00u, 0xF0u, 0x13u};
+            const std::vector<uint8_t> audioPayload(64u, 0x5Au);
+            const std::vector<uint8_t> videoPacket = pesPacket(0xE0u, videoPayload);
+            const std::vector<uint8_t> audioPacket = pesPacket(0xBDu, audioPayload);
+            std::vector<uint8_t> stream = videoPacket;
+            for (uint32_t i = 0u; i < scenario.audioPackets; ++i)
+            {
+                stream.insert(stream.end(), audioPacket.begin(), audioPacket.end());
+            }
+            stream.insert(stream.end(), videoPacket.begin(), videoPacket.end());
+            MpegAudioLayout layout;
+            layout.beforeRefused = static_cast<uint32_t>(videoPacket.size() + scenario.acceptFirstCalls * audioPacket.size());
+            layout.fromRefused = static_cast<uint32_t>(stream.size()) - layout.beforeRefused;
+            std::memcpy(rdram.data() + kMpegAudioStream, stream.data(), stream.size());
+            gMpegAudioProbe.streamSize = static_cast<uint32_t>(stream.size());
+            gMpegAudioProbe.acceptFirstCalls = scenario.acceptFirstCalls;
+            gMpegAudioProbe.acceptOnThirdOffer = scenario.acceptOnThirdOffer;
+            gMpegAudioProbe.cyclesBeforeThirdOffer = scenario.cyclesBeforeThirdOffer;
+
+            runtime.registerFunction(kMpegAudioMainPc, &testMpegAudioMain);
+            runtime.registerFunction(kMpegAudioResume1Pc, &testMpegAudioResume1);
+            runtime.registerFunction(kMpegAudioResume2Pc, &testMpegAudioResume2);
+            runtime.registerFunction(kMpegAudioResume3Pc, &testMpegAudioResume3);
+            runtime.registerFunction(kMpegAudioCallbackPc, &testMpegAudioCallback);
+            runtime.registerFunction(kMpegAudioVideoCallbackPc, &testMpegAudioVideoCallback);
+
+            const auto addStreamCallback = [&](uint32_t streamType, uint32_t function)
+            {
+                R5900Context addCtx{};
+                setRegU32(addCtx, 4, kMpegAudioHandle);
+                setRegU32(addCtx, 5, streamType);
+                setRegU32(addCtx, 6, 0u);
+                setRegU32(addCtx, 7, function);
+                setRegU32(addCtx, 8, 0u);
+                ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
+            };
+            addStreamCallback(0u, kMpegAudioVideoCallbackPc);
+            addStreamCallback(2u, kMpegAudioCallbackPc);
+
+            R5900Context mainContext{};
+            mainContext.pc = kMpegAudioMainPc;
+            runtime.eeScheduler().reset(rdram.data(), mainContext);
+            runtime.eeScheduler().run();
+            return layout;
+        };
+
+        tc.Run("sceMpegDemuxPssRing stops at an audio packet its stream callback refuses", [runMpegAudioDemux](TestCase &t)
+        {
+            MpegAudioScenario scenario;
+            scenario.audioPackets = 1u;
+            scenario.cyclesBeforeThirdOffer = 1'500'000u;
+            const MpegAudioLayout layout = runMpegAudioDemux(scenario);
+            const MpegAudioProbe &probe = gMpegAudioProbe;
+
+            t.Equals(probe.consumed[0], layout.beforeRefused,
+                     "the demuxer should stop before the audio packet whose callback refused");
+            t.Equals(probe.audioCallbacksAfter[0], 1u,
+                     "the audio callback should be asked once for the refused packet");
+            t.Equals(probe.videoCallbacksAfter[0], 1u,
+                     "the video packet behind the refused audio packet should not be demuxed yet");
+            t.Equals(probe.consumed[1], 0u,
+                     "offering the refused bytes again at once should consume nothing");
+            t.Equals(probe.audioCallbacksAfter[1], 1u,
+                     "a refused packet should not reach the callback again before the retry interval");
+            t.Equals(probe.consumed[2], layout.fromRefused,
+                     "once the callback accepts, the demuxer should take the rest of the stream");
+            t.Equals(probe.audioCallbacksAfter[2], 2u,
+                     "the accepted packet should have been offered to the callback again");
+            t.Equals(probe.videoCallbacksAfter[2], 2u,
+                     "the video packet behind the audio packet should be demuxed after it");
+        });
+
+        tc.Run("sceMpegDemuxPssRing counts the audio packets taken before the one its callback refuses", [runMpegAudioDemux](TestCase &t)
+        {
+            MpegAudioScenario scenario;
+            scenario.audioPackets = 2u;
+            scenario.acceptFirstCalls = 1u;
+            scenario.cyclesBeforeThirdOffer = 1'500'000u;
+            const MpegAudioLayout layout = runMpegAudioDemux(scenario);
+            const MpegAudioProbe &probe = gMpegAudioProbe;
+
+            t.Equals(probe.audioCallbacksAfter[0], 2u,
+                     "both audio packets should have been offered to the callback");
+            t.Equals(probe.consumed[0], layout.beforeRefused,
+                     "the call should report the video packet and the audio packet the callback took");
+            t.Equals(probe.consumed[1], 0u,
+                     "offering the refused packet again at once should consume nothing");
+            t.Equals(probe.consumed[2], layout.fromRefused,
+                     "once the callback accepts, the demuxer should take the rest of the stream");
+            t.Equals(probe.audioCallbacksAfter[2], 3u,
+                     "only the refused packet should have been offered to the callback again");
+        });
+
+        tc.Run("sceMpegDemuxPssRing gives up on audio packets its callback refuses for seconds", [runMpegAudioDemux](TestCase &t)
+        {
+            // A callback that never makes room must not freeze the movie: after the stall limit the packet is dropped,
+            // and so are the ones behind it for as long as the callback keeps refusing.
+            MpegAudioScenario scenario;
+            scenario.audioPackets = 2u;
+            scenario.acceptOnThirdOffer = false;
+            scenario.cyclesBeforeThirdOffer = 884'736'000u;
+            const MpegAudioLayout layout = runMpegAudioDemux(scenario);
+            const MpegAudioProbe &probe = gMpegAudioProbe;
+
+            t.Equals(probe.consumed[0], layout.beforeRefused,
+                     "the first refusal should stop the demuxer before the audio packet");
+            t.Equals(probe.consumed[1], 0u,
+                     "offering the refused packet again at once should consume nothing");
+            t.Equals(probe.audioCallbacksAfter[2], 3u,
+                     "both audio packets should have been offered to the callback once the retry interval had passed");
+            t.Equals(probe.consumed[2], layout.fromRefused,
+                     "the packets refused for seconds should be dropped so the stream goes on");
+        });
+
+        tc.Run("sceMpegDemuxPssRing continues at the ring base after the end of the ring", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+
+            constexpr uint32_t kMpegAddr = 0x00123000u;
+            constexpr uint32_t kCallbackEntry = 0x00124000u;
+            constexpr uint32_t kRingBase = 0x00128000u;
+            constexpr uint32_t kRingSize = 0x40u;
+            runtime.registerFunction(kCallbackEntry, &testRecordMpegStreamCallback);
+            runtime.registerFunction(kMpegCallbackStopPc, &testStopAfterMpegCallback);
+            R5900Context idleContext{};
+            idleContext.pc = kMpegCallbackStopPc;
+            runtime.eeScheduler().reset(rdram.data(), idleContext);
+
+            R5900Context addCtx{};
+            setRegU32(addCtx, 4, kMpegAddr);
+            setRegU32(addCtx, 5, 0u);
+            setRegU32(addCtx, 6, 0u);
+            setRegU32(addCtx, 7, kCallbackEntry);
+            setRegU32(addCtx, 8, 0u);
+            ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
+
+            // The PES header is the last thing in the ring and the payload is the first.
+            const std::vector<uint8_t> header = {0x00u, 0x00u, 0x01u, 0xE0u, 0x00u, 0x0Bu, 0x80u, 0x00u, 0x00u};
+            const std::vector<uint8_t> payload = {0x00u, 0x00u, 0x01u, 0xB3u, 0x14u, 0x00u, 0xF0u, 0x13u};
+            std::memcpy(rdram.data() + kRingBase + kRingSize - header.size(), header.data(), header.size());
+            std::memcpy(rdram.data() + kRingBase, payload.data(), payload.size());
+
+            gMpegStreamCallbackCount.store(0u, std::memory_order_release);
+            R5900Context demuxCtx{};
+            setRegU32(demuxCtx, 4, kMpegAddr);
+            setRegU32(demuxCtx, 5, kRingBase + kRingSize - static_cast<uint32_t>(header.size()));
+            setRegU32(demuxCtx, 6, static_cast<uint32_t>(header.size() + payload.size()));
+            setRegU32(demuxCtx, 7, kRingBase);
+            setRegU32(demuxCtx, 8, kRingSize);
+            ps2_stubs::sceMpegDemuxPssRing(rdram.data(), &demuxCtx, &runtime);
+            runtime.eeScheduler().run();
+
+            t.Equals(getRegS32(demuxCtx, 2), static_cast<int32_t>(header.size() + payload.size()),
+                     "the packet that wraps the ring should be consumed whole");
+            t.Equals(gMpegStreamCallbackCount.load(std::memory_order_acquire), 1u,
+                     "the packet that wraps the ring should reach the video callback");
+            t.Equals(gMpegStreamCallbackDataAddr.load(std::memory_order_acquire), kRingBase,
+                     "the payload should be read from the start of the ring");
+            t.Equals(gMpegStreamCallbackLen.load(std::memory_order_acquire), static_cast<uint32_t>(payload.size()),
+                     "the callback should see the whole payload");
+        });
+
         tc.Run("sceMpegGetPicture blocks as a typed scheduler wait and resumes on EOF", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -809,6 +1295,48 @@ void register_ps2_runtime_expansion_tests()
                      "EOF should resume the blocked GetPicture continuation");
             t.Equals(Ps2FastRead32(rdram.data(), kMpegNoDuplicateHandle + 0x08u), 1u,
                      "only the injected decoder frame should be counted as served");
+        });
+
+        tc.Run("sceMpegIsEnd reports the end after the program end code, without CD streaming", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            R5900Context idleContext{};
+            runtime.eeScheduler().reset(rdram.data(), idleContext);
+
+            constexpr uint32_t kMpegAddr = 0x00123000u;
+            constexpr uint32_t kDataAddr = 0x00128000u;
+            const auto demux = [&](const std::vector<uint8_t> &bytes)
+            {
+                std::memcpy(rdram.data() + kDataAddr, bytes.data(), bytes.size());
+                R5900Context ctx{};
+                setRegU32(ctx, 4, kMpegAddr);
+                setRegU32(ctx, 5, kDataAddr);
+                setRegU32(ctx, 6, static_cast<uint32_t>(bytes.size()));
+                setRegU32(ctx, 7, kDataAddr);
+                setRegU32(ctx, 8, static_cast<uint32_t>(bytes.size()));
+                ps2_stubs::sceMpegDemuxPssRing(rdram.data(), &ctx, &runtime);
+            };
+            const auto isEnd = [&]()
+            {
+                R5900Context ctx{};
+                setRegU32(ctx, 4, kMpegAddr);
+                ps2_stubs::sceMpegIsEnd(rdram.data(), &ctx, &runtime);
+                return getRegS32(ctx, 2);
+            };
+
+            // A video PES packet holding the start of a sequence header.
+            demux({0x00u, 0x00u, 0x01u, 0xE0u, 0x00u, 0x07u, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u, 0xB3u});
+            t.Equals(isEnd(), 0, "a stream still missing its program end code has not ended");
+
+            demux({0x00u, 0x00u, 0x01u, 0xB9u});
+            t.Equals(isEnd(), 1, "the program end code closes a stream the game reads by itself");
+
+            R5900Context resetCtx{};
+            setRegU32(resetCtx, 4, kMpegAddr);
+            ps2_stubs::sceMpegReset(rdram.data(), &resetCtx, &runtime);
+            t.Equals(isEnd(), 1, "sceMpegReset should not reopen an ended stream");
         });
 
         tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)
@@ -1403,6 +1931,7 @@ void register_ps2_runtime_expansion_tests()
             gs.writeRegister(GS_REG_XYZ2, xyz);
 
             const uint32_t insideOff = frameOffsetBytes(1u, 1u, 1u);
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             t.Equals(vram[insideOff + 0u], static_cast<uint8_t>(200u), "inside draw should write R");
             t.Equals(vram[insideOff + 1u], static_cast<uint8_t>(20u), "inside draw should write G");
             t.Equals(vram[insideOff + 2u], static_cast<uint8_t>(50u), "inside draw should write B");
@@ -1416,6 +1945,7 @@ void register_ps2_runtime_expansion_tests()
             gs.writeRegister(GS_REG_XYZ2, xyz);
             gs.writeRegister(GS_REG_XYZ2, xyz);
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             bool anyWrite = false;
             for (size_t i = 0; i < 1024u; ++i)
             {
@@ -1466,6 +1996,7 @@ void register_ps2_runtime_expansion_tests()
             gs.writeRegister(GS_REG_XYZ2, xyz);
 
             // ((200 - 40) * 64 >> 7) + 40 = 120
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             t.Equals(vram[pxOff + 0u], static_cast<uint8_t>(120u), "alpha blend should update R with FIX factor");
             t.Equals(vram[pxOff + 1u], static_cast<uint8_t>(120u), "alpha blend should update G with FIX factor");
             t.Equals(vram[pxOff + 2u], static_cast<uint8_t>(120u), "alpha blend should update B with FIX factor");

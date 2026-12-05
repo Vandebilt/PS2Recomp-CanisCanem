@@ -1,19 +1,25 @@
 #pragma once
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_page_bits.h"
+#include "runtime/gs/gs_page_bits.h"
 #include "runtime/gs/gs_texture_page_cache.h"
 
 #include <array>
 #include <atomic>
-#include <bitset>
 #include <condition_variable>
-#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+static_assert(GSMem::PageBits::kPageCount == GSMem::TexturePageCache::kPageCount,
+              "the page bit sets cover the pages of local memory");
+
+static_assert(GSMem::PageBits::kPageCount == GSMem::TexturePageCache::kPageCount,
+              "the page bit sets cover the pages of local memory");
 
 struct GSRegisters;
 
@@ -57,6 +63,10 @@ public:
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
+
+    // Whether Submit draws this primitive at once and on its own, in order, instead of queueing it with others for
+    // banded rasterization: its colour and depth share memory, or it samples memory its own writes change.
+    [[nodiscard]] static bool DrawsAlone(const GSPrimitiveBatch &batch);
 
 private:
     struct Command
@@ -172,7 +182,7 @@ private:
         bool trackReads = false;
         // Where a tracked batch logs what it overwrites in undoPages, so a cached copy can be rebuilt.
         std::vector<UndoEntry> *undo = nullptr;
-        const std::bitset<512> *undoPages = nullptr;
+        const GSMem::PageBits *undoPages = nullptr;
         RasterStats *stats = nullptr;
         // Set for a band of a queued batch, whose primitives never sample memory the batch writes.
         bool batched = false;
@@ -352,14 +362,14 @@ private:
     uint64_t m_pendingClutKey = 0;
     // First queued primitive after the latest CLUT load; earlier samples no longer decide the cached page.
     size_t m_pendingClutReadIndex = 0;
-    std::bitset<512> m_pendingWritePages;
-    std::bitset<512> m_pendingTexturePages;
-    std::bitset<512> m_pendingFramePages;
-    std::bitset<512> m_pendingDepthPages;
+    GSMem::PageBits m_pendingWritePages;
+    GSMem::PageBits m_pendingTexturePages;
+    GSMem::PageBits m_pendingFramePages;
+    GSMem::PageBits m_pendingDepthPages;
     // Pages sampled whole (not just the top byte of 32-bit words), and pages written in formats that
     // change that top byte.
-    std::bitset<512> m_pendingFullTexturePages;
-    std::bitset<512> m_pendingTopWritePages;
+    GSMem::PageBits m_pendingFullTexturePages;
+    GSMem::PageBits m_pendingTopWritePages;
     // A tracked batch samples pages it also draws (top bytes under RGB24/Z24 writes only), so it records
     // reads and overwritten words to leave the texture page cache exactly as a serial draw would.
     bool m_pendingTracked = false;
@@ -376,7 +386,9 @@ private:
     mutable std::mutex m_queueMutex;
     mutable std::condition_variable m_queueReady;
     mutable std::condition_variable m_queueProgress;
-    std::deque<Command> m_queue;
+    // A vector, not a deque: MSVC's deque allocates one block per Command (they are larger than 16 bytes), which put a
+    // heap allocation on every queued command. The GS thread swaps this with its own buffer, so both keep their capacity.
+    std::vector<Command> m_queue;
     uint64_t m_queueSubmitted = 0;
     uint64_t m_queueCompleted = 0;
     bool m_queueStop = false;
@@ -408,7 +420,7 @@ private:
         uint32_t cachedBefore = UINT32_MAX;
         std::vector<RowRange> bands;
         std::vector<uint32_t> order;
-        std::bitset<512> kept;
+        GSMem::PageBits kept;
         std::vector<RasterTrace> traces;
         std::vector<RasterStats> bandStats;
         std::atomic<uint32_t> next{0u};

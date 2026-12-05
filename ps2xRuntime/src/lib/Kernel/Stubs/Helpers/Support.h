@@ -322,7 +322,11 @@ namespace
         }
     }
 
-    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
+    // Looks up the sector the IOP drive uses for a host file.
+    using CdDriveSectorLookup = std::function<bool(const std::filesystem::path &, uint32_t &)>;
+
+    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut,
+                        const CdDriveSectorLookup &driveSector = {})
     {
         const std::string key = cdPathKey(ps2Path);
         if (key.empty())
@@ -389,10 +393,20 @@ namespace
         CdFileEntry entry;
         entry.hostPath = path;
         entry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(sizeBytes, 0xFFFFFFFFu));
-        entry.baseLbn = g_nextPseudoLbn;
         entry.sectors = sectorsForBytes(sizeBytes);
 
-        g_nextPseudoLbn += entry.sectors + 1;
+        // Games pass this sector to their own IOP modules, so it has to be the drive's number.
+        // A made-up one is only used when the drive has none (empty file, or a disc image).
+        uint32_t driveLbn = 0;
+        if (sizeBytes != 0u && driveSector && driveSector(path, driveLbn))
+        {
+            entry.baseLbn = driveLbn;
+        }
+        else
+        {
+            entry.baseLbn = g_nextPseudoLbn;
+            g_nextPseudoLbn += entry.sectors + 1;
+        }
         g_cdFilesByKey.emplace(key, entry);
         entryOut = entry;
         g_lastCdError = 0;

@@ -24,6 +24,11 @@ namespace ps2x::iop::detail
     namespace
     {
         constexpr uint32_t kSectorSize = 2048u;
+        // A mastered disc keeps going after its last file (padding up to the end of the layer), and block-based streaming
+        // readers overshoot the end of that file: Bully's CDSTREAM.IRX fetches 16 KB at a time, so the tail of the last
+        // file is read as a full block. The synthesized volume ends right after its last file, so sectors past the end
+        // read as zeros for as far as a single IOP read can reach (the IOP RAM size).
+        constexpr uint32_t kTrailingPaddingSectors = IopMemory::RamSize / kSectorSize;
         constexpr uint32_t kPrimaryVolumeDescriptorLsn = 16u;
         constexpr uint32_t kVolumeDescriptorTerminatorLsn = 17u;
         constexpr uint32_t kFirstDirectoryLsn = 20u;
@@ -205,6 +210,22 @@ namespace ps2x::iop::detail
             imageHandle = 0u;
         }
 
+        bool findSectorForHostFile(const std::filesystem::path &hostFile, uint32_t &sector)
+        {
+            if (!host.hostPath(HostPathKind::CdImage).empty())
+                return false;
+            const std::filesystem::path root(host.hostPath(HostPathKind::CdRoot));
+            const std::filesystem::path relative =
+                hostFile.lexically_normal().lexically_relative(root.lexically_normal());
+            if (relative.empty())
+                return false;
+            const IsoNode *node = findVirtualIsoNode("cdrom0:/" + relative.generic_string());
+            if (!node || node->directory)
+                return false;
+            sector = node->lsn;
+            return true;
+        }
+
         bool dispatchImport(uint16_t ordinal, IopCpuState &cpu)
         {
             const uint32_t a0 = cpu.gpr[4];
@@ -279,6 +300,14 @@ namespace ps2x::iop::detail
 
             case 13: // sceCdDiskReady
                 cpu.gpr[2] = kCdvdReadyComplete;
+                return true;
+
+            case 14: // sceCdTrayReq
+                // The host image is never swapped, so the tray-open counter that CD_TRAY_CHECK (2) reports stays
+                // zero; open (0) and close (1) are accepted and leave the disc in place.
+                if (a0 == 2u && a1 != 0u)
+                    memory.write32(a1, 0u);
+                cpu.gpr[2] = 1u;
                 return true;
 
             case 24: // sceCdReadClock
@@ -668,7 +697,7 @@ namespace ps2x::iop::detail
             if (!node)
             {
                 std::memset(destination, 0, kSectorSize);
-                return lsn < volumeSectors;
+                return lsn < volumeSectors + kTrailingPaddingSectors;
             }
             if (node->handle == 0u)
                 node->handle = host.openHostFile(node->hostPath.string());
@@ -778,5 +807,10 @@ namespace ps2x::iop::detail
     std::optional<IopCdvd::CompletionCallback> IopCdvd::takeCompletionCallback() noexcept
     {
         return m_impl->takeCompletionCallback();
+    }
+
+    bool IopCdvd::findSectorForHostFile(const std::filesystem::path &hostFile, uint32_t &sector)
+    {
+        return m_impl->findSectorForHostFile(hostFile, sector);
     }
 }

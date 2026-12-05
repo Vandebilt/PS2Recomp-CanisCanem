@@ -120,6 +120,30 @@ namespace
         return tag;
     }
 
+    // `count` back-to-back GIF packets, each a single A+D write with EOP set; the data qword carries the marker 1..count.
+    std::vector<uint8_t> makeMarkedEopPackets(uint8_t count)
+    {
+        std::vector<uint8_t> packets;
+        for (uint8_t marker = 1u; marker <= count; ++marker)
+        {
+            appendU64(packets, makeGifTag(1u, GIF_FMT_PACKED, 1u, true));
+            appendU64(packets, 0x0Eull); // REGS: A+D
+            appendU64(packets, marker);
+            appendU64(packets, 0x7Full); // unused register address: the capture only inspects the bytes
+        }
+        return packets;
+    }
+
+    // Kicks a GIF DMA chain (one END tag followed by `payload`) at `chainAddr`.
+    void kickGifChain(PS2Memory &mem, uint32_t chainAddr, const std::vector<uint8_t> &payload)
+    {
+        uint8_t *rdram = mem.getRDRAM();
+        writeDmaTag(rdram, chainAddr, makeDmaTag(static_cast<uint16_t>(payload.size() / 16u), 7u, 0u));
+        std::memcpy(rdram + chainAddr + 16u, payload.data(), payload.size());
+        mem.writeIORegister(0x1000A000u + 0x30u, chainAddr);
+        mem.writeIORegister(0x1000A000u + 0x00u, 0x104u); // STR | CHAIN
+    }
+
     uint64_t makeGsFrame(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t mask = 0u)
     {
         return static_cast<uint64_t>(fbp & 0x1FFu) |
@@ -560,6 +584,42 @@ void register_ps2_memory_tests()
             t.Equals(sw, 0x00008001u, "zero-extend w");
         });
 
+        tc.Run("VIF UNPACK V4-5 expands RGBA5551 channels to 8-bit values", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            std::memset(mem.getVU1Data(), 0, PS2_VU1_DATA_SIZE);
+
+            // UNPACK V4-5 (opcode 0x6F), num=2, addr=0. Each vector is one 16-bit RGBA5551 value:
+            // R = bits 0-4, G = bits 5-9, B = bits 10-14, A = bit 15. The VIF scales the colour channels
+            // by 8 (<<3) and the alpha bit by 128 (<<7), which is what games rely on for vertex colours.
+            const uint16_t comps[2] = {
+                static_cast<uint16_t>(0x1Fu | (0x10u << 5) | (0x01u << 10) | 0x8000u), // R=31 G=16 B=1 A=1
+                static_cast<uint16_t>((0x1Fu << 5) | (0x1Fu << 10))};                  // R=0 G=31 B=31 A=0
+
+            std::vector<uint8_t> packet;
+            appendU32(packet, makeVifCmd(0x6Fu, 2u, 0x0000u));
+            for (uint16_t c : comps)
+            {
+                const size_t pos = packet.size();
+                packet.resize(pos + sizeof(uint16_t));
+                std::memcpy(packet.data() + pos, &c, sizeof(uint16_t));
+            }
+            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            const uint8_t *vu1 = mem.getVU1Data();
+            uint32_t v[2][4] = {};
+            std::memcpy(v, vu1, sizeof(v));
+            t.Equals(v[0][0], 0xF8u, "V4-5 vector 0 R = 31 << 3");
+            t.Equals(v[0][1], 0x80u, "V4-5 vector 0 G = 16 << 3");
+            t.Equals(v[0][2], 0x08u, "V4-5 vector 0 B = 1 << 3");
+            t.Equals(v[0][3], 0x80u, "V4-5 vector 0 A = 1 << 7");
+            t.Equals(v[1][0], 0x00u, "V4-5 vector 1 R = 0");
+            t.Equals(v[1][1], 0xF8u, "V4-5 vector 1 G = 31 << 3");
+            t.Equals(v[1][2], 0xF8u, "V4-5 vector 1 B = 31 << 3");
+            t.Equals(v[1][3], 0x00u, "V4-5 vector 1 A = 0");
+        });
+
         tc.Run("VIF UNPACK bit15 adds TOPS to destination address", [](TestCase &t)
         {
             PS2Memory mem;
@@ -985,6 +1045,74 @@ void register_ps2_memory_tests()
             t.IsTrue(secondOk, "second queued PATH3 packet should flush in-order");
         });
 
+        tc.Run("VIF1 MSKPATH3 unmask lets exactly one queued PATH3 GIF packet through", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::vector<std::vector<uint8_t>> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+                                     { captured.emplace_back(data, data + sizeBytes); });
+
+            // Texture streaming as Bully does it: the EE masks PATH3, kicks one GIF DMA chain made of EOP-terminated
+            // packets, and the VIF1 chain opens a short unmask window per packet. A packet already in flight finishes
+            // (the mask only holds back the next one), so each window releases exactly one packet.
+            const uint32_t maskCmd = makeVifCmd(0x06u, 0u, 0x8000u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&maskCmd), sizeof(maskCmd));
+            kickGifChain(mem, 0x00030000u, makeMarkedEopPackets(3u));
+            t.IsTrue(captured.empty(), "a GIF DMA chain kicked while PATH3 is masked should be held back");
+
+            std::vector<uint8_t> stream;
+            for (uint32_t window = 0u; window < 2u; ++window)
+            {
+                appendU32(stream, makeVifCmd(0x06u, 0u, 0x0000u)); // MSKPATH3: unmask
+                for (uint32_t nop = 0u; nop < 8u; ++nop)
+                    appendU32(stream, 0u); // VIF NOPs while the packet is in flight
+                appendU32(stream, makeVifCmd(0x06u, 0u, 0x8000u)); // MSKPATH3: mask again
+            }
+            mem.processVIF1Data(stream.data(), static_cast<uint32_t>(stream.size()));
+
+            t.Equals(captured.size(), static_cast<size_t>(2u), "two unmask windows should release exactly two PATH3 packets");
+            t.IsTrue(captured.size() >= 1u && captured[0].size() == 32u && captured[0][16] == 1u,
+                     "the first window should release the first packet only");
+            t.IsTrue(captured.size() >= 2u && captured[1].size() == 32u && captured[1][16] == 2u,
+                     "the second window should release the second packet only");
+            t.IsTrue(mem.isPath3Masked(), "PATH3 should stay masked after the last window");
+
+            const uint32_t unmaskCmd = makeVifCmd(0x06u, 0u, 0x0000u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&unmaskCmd), sizeof(unmaskCmd));
+            t.Equals(captured.size(), static_cast<size_t>(3u), "the last packet should flow once PATH3 is unmasked again");
+            t.IsTrue(captured.size() >= 3u && captured[2].size() == 32u && captured[2][16] == 3u,
+                     "the last packet should arrive after the earlier ones");
+        });
+
+        tc.Run("VIF1 stream ending with PATH3 unmasked releases the whole PATH3 queue in order", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::vector<std::vector<uint8_t>> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+                                     { captured.emplace_back(data, data + sizeBytes); });
+
+            const uint32_t maskCmd = makeVifCmd(0x06u, 0u, 0x8000u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&maskCmd), sizeof(maskCmd));
+            kickGifChain(mem, 0x00030000u, makeMarkedEopPackets(3u));
+            t.IsTrue(captured.empty(), "a GIF DMA chain kicked while PATH3 is masked should be held back");
+
+            // Sony-style frame: mask while PATH2 data flows, unmask once at the end; nothing re-masks PATH3, so every
+            // queued packet keeps flowing after the first one starts.
+            const uint32_t unmaskCmd = makeVifCmd(0x06u, 0u, 0x0000u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&unmaskCmd), sizeof(unmaskCmd));
+
+            t.Equals(captured.size(), static_cast<size_t>(3u), "an unmask that is never undone should release every queued packet");
+            for (size_t i = 0u; i < captured.size(); ++i)
+            {
+                t.IsTrue(captured[i].size() == 32u && captured[i][16] == static_cast<uint8_t>(i + 1u),
+                         "queued PATH3 packets should be released one EOP packet at a time, in order");
+            }
+        });
+
         tc.Run("GIF arbiter prioritizes PATH1 then PATH2 then PATH3", [](TestCase &t)
         {
             std::vector<uint8_t> order;
@@ -1207,6 +1335,46 @@ void register_ps2_memory_tests()
             t.IsTrue(!captured.empty() && captured[0].size() == 16u &&
                          std::memcmp(captured[0].data(), scratch + 0x200u, 16u) == 0,
                      "SPR-flagged REFE data should come from scratchpad, not RDRAM");
+        });
+
+        tc.Run("GIF DMA chain longer than 4096 tags is delivered in full", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kChainAddr = 0x00100000u;
+            // Texture-heavy frames (Bully queues one upload per texture, ~22 tags each) build chains of 4300+ tags.
+            constexpr uint32_t kTagCount = 6000u;
+            constexpr uint32_t kTagStride = 32u; // CNT tag followed by one payload qword.
+
+            uint8_t *rdram = mem.getRDRAM();
+            for (uint32_t i = 0; i < kTagCount; ++i)
+            {
+                const uint32_t tagAddr = kChainAddr + i * kTagStride;
+                const bool last = (i + 1u) == kTagCount;
+                writeDmaTag(rdram, tagAddr, makeDmaTag(1u, last ? 7u : 1u, 0u));
+                std::memset(rdram + tagAddr + 16u, 0, 16u);
+                std::memcpy(rdram + tagAddr + 16u, &i, sizeof(i));
+            }
+
+            std::vector<uint8_t> received;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                received.insert(received.end(), data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, kChainAddr), "write TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "write CHCR STR|CHAIN should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(received.size(), static_cast<size_t>(kTagCount) * 16u,
+                     "every payload qword of a 6000-tag chain should reach the GIF");
+            uint32_t lastIndex = 0u;
+            if (received.size() >= 16u)
+                std::memcpy(&lastIndex, received.data() + received.size() - 16u, sizeof(lastIndex));
+            t.Equals(lastIndex, kTagCount - 1u, "the payload of the final END tag should be delivered");
+            t.Equals(mem.readIORegister(kGifCh + 0x00u) & 0x100u, 0u, "the completed chain should clear STR");
         });
 
         tc.Run("GIF REFS tags wait for D_STADR under DMAC stall control", [](TestCase &t)

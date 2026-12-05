@@ -1,5 +1,6 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "ps2_path3_queue.h"
 #include <cstring>
 
 enum VIFCmd : uint8_t
@@ -386,8 +387,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
+            // Unmasking lets PATH3 start its next packet. A packet that has started runs to its EOP even if the mask
+            // comes right back, and only the packets behind it stay held. Engines that stream textures through a
+            // PATH3 DMA chain (Bully) rely on that: one unmask window per packet, uploaded just before the draw that
+            // samples it. Release a single packet here; whatever is still queued when this VIF1 stream ends with
+            // PATH3 unmasked is released below.
             if (wasMasked && !m_path3Masked)
-                flushMaskedPath3Packets();
+                ps2_path3::releasePackets(*this, 1u, true);
             continue;
         }
         else if (opcode == VIF_MARK)
@@ -697,13 +703,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
                     else if (vl == 3u && vn == 3u)
                     {
-                        // V4-5: packed color-like format in a single 16-bit value.
+                        // V4-5: RGBA5551 in a single 16-bit value. The VIF widens it to 8-bit channels:
+                        // colour channels are shifted left by 3 and the alpha bit by 7 (0x80 when set).
                         uint16_t packed = 0;
                         std::memcpy(&packed, srcVec, sizeof(packed));
-                        decompressed[0] = packed & 0x1Fu;
-                        decompressed[1] = (packed >> 5) & 0x1Fu;
-                        decompressed[2] = (packed >> 10) & 0x1Fu;
-                        decompressed[3] = (packed >> 15) & 0x01u;
+                        decompressed[0] = (packed & 0x1Fu) << 3;
+                        decompressed[1] = ((packed >> 5) & 0x1Fu) << 3;
+                        decompressed[2] = ((packed >> 10) & 0x1Fu) << 3;
+                        decompressed[3] = ((packed >> 15) & 0x01u) << 7;
                     }
                     else
                     {
@@ -780,4 +787,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             continue;
         }
     }
+
+    // PATH3 left unmasked keeps streaming whatever it still holds once the unmask window stays open.
+    if (!m_path3Masked)
+        flushMaskedPath3Packets();
 }

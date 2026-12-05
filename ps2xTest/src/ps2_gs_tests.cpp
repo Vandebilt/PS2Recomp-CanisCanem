@@ -7,6 +7,8 @@
 #include "ps2_syscalls.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_lerp.h"
+#include "runtime/gs/gs_page_bits.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -16,9 +18,12 @@
 #include "Stubs/GS.h"
 
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1068,6 +1073,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ3, xyz(0u, 6u));
             gs.writeRegister(GS_REG_XYZ2, xyz(6u, 6u));
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             t.Equals(readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u), 0u,
                      "XYZ3 should suppress the completed ABC triangle");
             t.Equals(readReferencePSMCT32Pixel(vram, 0u, 1u, 4u, 4u), kColor,
@@ -1102,6 +1108,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_FOG, static_cast<uint64_t>(fog) << 56);
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+                gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
 
@@ -1144,6 +1151,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT));
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+                gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
 
@@ -1174,6 +1182,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t blendedPixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&blendedPixel, vram.data(), sizeof(blendedPixel));
             t.Equals(blendedPixel, 0x013F3F3Fu,
                      "without PABE, low-alpha fullscreen copies should still apply ALPHA blending");
@@ -1186,6 +1195,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pabeBypassedPixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pabeBypassedPixel, vram.data(), sizeof(pabeBypassedPixel));
             t.Equals(pabeBypassedPixel, 0x01000000u,
                      "with PABE enabled, low-alpha source pixels should bypass ALPHA blending and overwrite the destination");
@@ -1198,6 +1208,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t highAlphaPixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&highAlphaPixel, vram.data(), sizeof(highAlphaPixel));
             t.Equals(highAlphaPixel, 0x803F3F3Fu,
                      "with PABE enabled, high-alpha source pixels should still use the configured ALPHA blend");
@@ -1220,6 +1231,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixelWithoutFba = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixelWithoutFba, vram.data(), sizeof(pixelWithoutFba));
             t.Equals(pixelWithoutFba, 0x01112233u,
                      "without FBA, CT32 writes should preserve the source alpha byte");
@@ -1232,6 +1244,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixelWithFba = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixelWithFba, vram.data(), sizeof(pixelWithFba));
             t.Equals(pixelWithFba, 0x81112233u,
                      "with FBA enabled, CT32 writes should force the framebuffer alpha high bit");
@@ -1303,6 +1316,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, kUvRow1);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             const uint32_t dstPixel = readReferenceFramePSMCT32Pixel(vram, 150u, 1u, 0u, 0u);
             t.Equals(dstPixel, static_cast<uint32_t>(kSourceColor),
                      "CT32 primitives should land in the same local-memory layout that later CT32 texture sampling expects");
@@ -1654,6 +1668,137 @@ void register_ps2_gs_tests()
             std::memcpy(&pixel, latchedFrame.data() + (64u * 4u) + 4u, sizeof(pixel));
             t.Equals(pixel, kBottomRight,
                      "latched host presentation should preserve subsequent rows without the internal 640-pixel stride");
+        });
+
+        tc.Run("latched host presentation line-doubles a half-height buffer shown with vertical magnification", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 1ull;
+            regs.dispfb1 =
+                150ull |
+                (10ull << 9) |
+                (static_cast<uint64_t>(GS_PSM_CT32) << 15);
+            // DH+1 = 448 screen lines with MAGV = 1: the GS reads 224 buffer lines and shows each one twice
+            // (field-sized buffers, as Bully's intro uses). The lines that follow the buffer in memory belong to
+            // something else (the other draw buffer) and must never reach the screen.
+            regs.display1 =
+                (639ull << 32) |
+                (447ull << 44) |
+                (1ull << 27);
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+
+            constexpr uint32_t kFirstLine = 0xFF332211u;
+            constexpr uint32_t kSecondLine = 0xFF665544u;
+            constexpr uint32_t kLastLine = 0xFF998877u;
+            constexpr uint32_t kBeyondBuffer = 0xFFCCBBAAu;
+            writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, 0u, 0u, kFirstLine);
+            writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, 0u, 1u, kSecondLine);
+            writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, 0u, 223u, kLastLine);
+            for (uint32_t x = 0u; x < 640u; x += 64u)
+                writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, x, 224u, kBeyondBuffer);
+
+            gs.latchHostPresentationFrame();
+
+            std::vector<uint8_t> frame;
+            uint32_t width = 0u;
+            uint32_t height = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(frame, width, height),
+                     "a magnified display should still latch a readable frame");
+            t.Equals(width, 640u, "magnification must not change the display width");
+            t.Equals(height, 448u, "the host frame keeps the screen height of the magnified display");
+            if (frame.size() < 640u * 448u * 4u)
+            {
+                t.IsTrue(false, "the latched frame should hold 640x448 pixels");
+                return;
+            }
+
+            auto pixelAt = [&frame](uint32_t x, uint32_t y)
+            {
+                uint32_t pixel = 0u;
+                std::memcpy(&pixel, frame.data() + (static_cast<size_t>(y) * 640u + x) * 4u, sizeof(pixel));
+                return pixel;
+            };
+            t.Equals(pixelAt(0u, 0u), kFirstLine, "buffer line 0 fills screen line 0");
+            t.Equals(pixelAt(0u, 1u), kFirstLine, "buffer line 0 is repeated on screen line 1");
+            t.Equals(pixelAt(0u, 2u), kSecondLine, "buffer line 1 fills screen line 2");
+            t.Equals(pixelAt(0u, 3u), kSecondLine, "buffer line 1 is repeated on screen line 3");
+            t.Equals(pixelAt(0u, 446u), kLastLine, "buffer line 223 fills screen line 446");
+            t.Equals(pixelAt(0u, 447u), kLastLine, "buffer line 223 is repeated on the last screen line");
+            uint32_t leaked = 0u;
+            for (uint32_t y = 0u; y < 448u; ++y)
+                for (uint32_t x = 0u; x < 640u; x += 64u)
+                    if (pixelAt(x, y) == kBeyondBuffer)
+                        ++leaked;
+            t.Equals(leaked, 0u, "memory past the magnified buffer must not be shown");
+        });
+
+        tc.Run("latched host presentation line-doubles a field-sized buffer in interlaced frame mode", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 1ull;
+            // INT=1, FFMD=1: libgraph programs DH = 2h - 1 for an h-line buffer (Bully's intro draws 640x224
+            // fields into two buffers it flips every vblank), and both fields read the same lines.
+            regs.smode2 = 0x3ull;
+            regs.dispfb1 =
+                150ull |
+                (10ull << 9) |
+                (static_cast<uint64_t>(GS_PSM_CT32) << 15);
+            regs.display1 =
+                (639ull << 32) |
+                (447ull << 44);
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+
+            constexpr uint32_t kFirstLine = 0xFF332211u;
+            constexpr uint32_t kSecondLine = 0xFF665544u;
+            constexpr uint32_t kLastLine = 0xFF998877u;
+            constexpr uint32_t kOtherBuffer = 0xFFCCBBAAu;
+            writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, 0u, 0u, kFirstLine);
+            writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, 0u, 1u, kSecondLine);
+            writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, 0u, 223u, kLastLine);
+            // The second draw buffer sits right after the first one: it is the other half of the screen height
+            // when both are read as a single 448-line frame, which is what duplicated the whole picture.
+            for (uint32_t x = 0u; x < 640u; x += 64u)
+                writeReferenceFramePSMCT32Pixel(vram, 150u, 10u, x, 224u, kOtherBuffer);
+
+            gs.latchHostPresentationFrame();
+
+            std::vector<uint8_t> frame;
+            uint32_t width = 0u;
+            uint32_t height = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(frame, width, height),
+                     "an interlaced frame-mode display should still latch a readable frame");
+            t.Equals(width, 640u, "frame mode must not change the display width");
+            t.Equals(height, 448u, "the host frame keeps the screen height of the interlaced display");
+            if (frame.size() < 640u * 448u * 4u)
+            {
+                t.IsTrue(false, "the latched frame should hold 640x448 pixels");
+                return;
+            }
+
+            auto pixelAt = [&frame](uint32_t x, uint32_t y)
+            {
+                uint32_t pixel = 0u;
+                std::memcpy(&pixel, frame.data() + (static_cast<size_t>(y) * 640u + x) * 4u, sizeof(pixel));
+                return pixel;
+            };
+            t.Equals(pixelAt(0u, 0u), kFirstLine, "buffer line 0 fills screen line 0");
+            t.Equals(pixelAt(0u, 1u), kFirstLine, "buffer line 0 is repeated on screen line 1");
+            t.Equals(pixelAt(0u, 2u), kSecondLine, "buffer line 1 fills screen line 2");
+            t.Equals(pixelAt(0u, 3u), kSecondLine, "buffer line 1 is repeated on screen line 3");
+            t.Equals(pixelAt(0u, 446u), kLastLine, "buffer line 223 fills screen line 446");
+            t.Equals(pixelAt(0u, 447u), kLastLine, "buffer line 223 is repeated on the last screen line");
+            uint32_t leaked = 0u;
+            for (uint32_t y = 0u; y < 448u; ++y)
+                for (uint32_t x = 0u; x < 640u; x += 64u)
+                    if (pixelAt(x, y) == kOtherBuffer)
+                        ++leaked;
+            t.Equals(leaked, 0u, "the other draw buffer must not be shown below the first one");
         });
 
         tc.Run("latched host presentation reads preferred CT32 source with GS swizzle", [](TestCase &t)
@@ -3079,6 +3224,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
                      "T4 CSM1 lookup should keep the cached palette after its source VRAM is reused");
@@ -3969,6 +4115,615 @@ void register_ps2_gs_tests()
             t.IsTrue(serial == render(4u, true), "a GS thread must leave VRAM and the texture buffer as serially");
         });
 
+        tc.Run("GS queues a post-process copy whose texture, as declared, only wraps onto the frame and depth buffers", [](TestCase &t)
+        {
+            // A 640x448 copy of the offscreen buffer at page 280 onto the display buffer at page 0. The texture is declared
+            // 1024x1024, so its pages as declared wrap around VRAM onto the display buffer, and the depth buffer sits on
+            // the offscreen pages; the copy reads only the texels it covers and neither tests nor writes depth.
+            auto copy = [](uint32_t fbp)
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                state.prim.type = GS_PRIM_SPRITE;
+                state.prim.tme = true;
+                state.prim.fst = true;
+                state.linearFilter = true;
+                auto &ctx = state.context;
+                ctx.frame.fbp = fbp;
+                ctx.frame.fbw = 10u;
+                ctx.frame.psm = GS_PSM_CT32;
+                ctx.zbuf.zbp = 280u;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.zbuf.zmask = true;
+                ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                ctx.scissor = {0u, 639u, 0u, 447u};
+                ctx.tex0.tbp0 = 280u * 32u;
+                ctx.tex0.tbw = 10u;
+                ctx.tex0.psm = GS_PSM_CT32;
+                ctx.clamp = 0x5ull; // CLAMP on both axes
+                state.textureWidth = 1024u;
+                state.textureHeight = 1024u;
+                batch.vertexCount = 2u;
+                batch.vertices[1].x = 640.0f;
+                batch.vertices[1].y = 448.0f;
+                batch.vertices[1].u = static_cast<uint16_t>(640u * 16u);
+                batch.vertices[1].v = static_cast<uint16_t>(448u * 16u);
+                return batch;
+            };
+
+            t.IsTrue(!GSCpuBackend::DrawsAlone(copy(0u)), "a clamped copy of the offscreen buffer shares no page with the frame it draws");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(copy(140u)), "the same copy onto the second display buffer is queued as well");
+
+            GSPrimitiveBatch stq = copy(0u);
+            stq.state.prim.fst = false;
+            stq.vertices[1].s = 640.0f / 1024.0f;
+            stq.vertices[1].t = 448.0f / 1024.0f;
+            stq.vertices[0].q = 1.0f;
+            stq.vertices[1].q = 1.0f;
+            t.IsTrue(!GSCpuBackend::DrawsAlone(stq), "texture coordinates given as S,T,Q bound the texels a sprite reads as well");
+
+            GSPrimitiveBatch repeated = copy(0u);
+            repeated.state.context.clamp = 0ull;
+            t.IsTrue(!GSCpuBackend::DrawsAlone(repeated),
+                     "a repeating bilinear 1:1 copy never reads below its first texel, so nothing wraps onto the display buffer");
+
+            GSPrimitiveBatch magnified = copy(0u);
+            magnified.state.context.clamp = 0ull;
+            magnified.vertices[1].u = static_cast<uint16_t>(320u * 16u);
+            magnified.vertices[1].v = static_cast<uint16_t>(224u * 16u);
+            t.IsTrue(GSCpuBackend::DrawsAlone(magnified),
+                     "a repeating bilinear magnification starting at texel 0 reads the texel wrapped to the far edge, which lies on the display buffer");
+
+            GSPrimitiveBatch inside = copy(0u);
+            inside.state.context.clamp = 0ull;
+            inside.vertices[0].u = static_cast<uint16_t>(100u * 16u);
+            inside.vertices[0].v = static_cast<uint16_t>(100u * 16u);
+            inside.vertices[1].u = static_cast<uint16_t>(740u * 16u);
+            inside.vertices[1].v = static_cast<uint16_t>(548u * 16u);
+            t.IsTrue(!GSCpuBackend::DrawsAlone(inside), "a repeating copy that stays clear of the texture's edges never wraps");
+
+            GSPrimitiveBatch wide = copy(0u);
+            wide.state.context.clamp = 0xAull; // REGION_CLAMP on both axes: the region may be anywhere in 1024 texels
+            t.IsTrue(GSCpuBackend::DrawsAlone(wide), "region modes keep the whole declared texture, which wraps onto the display buffer");
+
+            GSPrimitiveBatch triangle = copy(0u);
+            triangle.state.prim.type = GS_PRIM_TRIANGLE;
+            triangle.vertexCount = 3u;
+            t.IsTrue(GSCpuBackend::DrawsAlone(triangle), "a triangle is not narrowed to its texture coordinates and keeps the declared texture");
+
+            GSPrimitiveBatch writesDepth = copy(0u);
+            writesDepth.state.context.zbuf.zmask = false;
+            t.IsTrue(GSCpuBackend::DrawsAlone(writesDepth), "a copy that writes depth over the pages it reads is drawn alone");
+
+            GSPrimitiveBatch testsDepth = copy(0u);
+            testsDepth.state.context.test = (2ull << 17u) | (1ull << 16u); // ZTST = GEQUAL reads depth even with ZMSK
+            t.IsTrue(GSCpuBackend::DrawsAlone(testsDepth), "a copy that reads depth from the pages it samples is drawn alone");
+
+            t.IsTrue(GSCpuBackend::DrawsAlone(copy(280u)), "a copy onto the buffer it reads is drawn alone");
+        });
+
+        tc.Run("GS bounds the texels a sprite reads by its filtering margin and by dividing S and T by Q", [](TestCase &t)
+        {
+            // A small sprite sampling a 128x64 texture at page 400, which is two pages wide: page 401 holds columns 64..127
+            // of the first 32 rows, and pages 402 and 403 the next 32 rows. It writes depth at page zbp, so it is drawn alone
+            // exactly when the texels it can read reach that page.
+            auto sprite = [](uint32_t zbp, float s0, float t0, float s1, float t1, float q)
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                state.prim.type = GS_PRIM_SPRITE;
+                state.prim.tme = true;
+                state.prim.fst = false;
+                state.linearFilter = true;
+                auto &ctx = state.context;
+                ctx.frame.fbp = 100u;
+                ctx.frame.fbw = 2u;
+                ctx.frame.psm = GS_PSM_CT32;
+                ctx.zbuf.zbp = zbp;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.zbuf.zmask = false;
+                ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                ctx.scissor = {0u, 127u, 0u, 63u};
+                ctx.tex0.tbp0 = 400u * 32u;
+                ctx.tex0.tbw = 2u;
+                ctx.tex0.psm = GS_PSM_CT32;
+                ctx.clamp = 0x5ull; // CLAMP on both axes
+                state.textureWidth = 128u;
+                state.textureHeight = 64u;
+                batch.vertexCount = 2u;
+                batch.vertices[1].x = 8.0f;
+                batch.vertices[1].y = 8.0f;
+                batch.vertices[0].s = s0;
+                batch.vertices[0].t = t0;
+                batch.vertices[1].s = s1;
+                batch.vertices[1].t = t1;
+                batch.vertices[0].q = q;
+                batch.vertices[1].q = q;
+                return batch;
+            };
+
+            // Bilinear sampling at row 31.7 also reads row 32, which lies on page 402; at 30.2 it stops at row 31.
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(402u, 0.0f, 10.0f / 64.0f, 8.0f / 128.0f, 31.7f / 64.0f, 1.0f)),
+                     "a bilinear sprite reaching row 31.7 reads the next row, on the page its depth writes");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(402u, 0.0f, 10.0f / 64.0f, 8.0f / 128.0f, 30.2f / 64.0f, 1.0f)),
+                     "a bilinear sprite reaching row 30.2 stays on the first 32 rows");
+            // The same along a row: 63.7 reaches column 64, on page 401.
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(401u, 10.0f / 128.0f, 10.0f / 64.0f, 63.7f / 128.0f, 12.0f / 64.0f, 1.0f)),
+                     "a bilinear sprite reaching column 63.7 reads the next column, on the page its depth writes");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(401u, 10.0f / 128.0f, 10.0f / 64.0f, 62.2f / 128.0f, 12.0f / 64.0f, 1.0f)),
+                     "a bilinear sprite reaching column 62.2 stays on the first 64 columns");
+            // The same below the first coordinate: from column 64.2 a bilinear read also takes column 63, on page 400, and from
+            // 65.2 it starts on page 401; likewise from row 32.2 it takes row 31 and from 33.2 it starts on page 402.
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(400u, 64.2f / 128.0f, 10.0f / 64.0f, 70.0f / 128.0f, 12.0f / 64.0f, 1.0f)),
+                     "a bilinear sprite starting at column 64.2 reads the column before it, on the page its depth writes");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(400u, 65.2f / 128.0f, 10.0f / 64.0f, 70.0f / 128.0f, 12.0f / 64.0f, 1.0f)),
+                     "a bilinear sprite starting at column 65.2 stays on the second 64 columns");
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(400u, 10.0f / 128.0f, 32.2f / 64.0f, 18.0f / 128.0f, 40.0f / 64.0f, 1.0f)),
+                     "a bilinear sprite starting at row 32.2 reads the row before it, on the page its depth writes");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(400u, 10.0f / 128.0f, 33.2f / 64.0f, 18.0f / 128.0f, 40.0f / 64.0f, 1.0f)),
+                     "a bilinear sprite starting at row 33.2 stays below the first 32 rows");
+            // S and T are divided by Q: 0.1367 / 0.25 is column 70 of 128, on page 401, though 0.1367 * 128 is not.
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(401u, 0.0f, 10.0f / 64.0f * 0.25f, 70.0f / 128.0f * 0.25f, 12.0f / 64.0f * 0.25f, 0.25f)),
+                     "texture coordinates are divided by Q before they select the texels a sprite reads");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(401u, 0.0f, 10.0f / 64.0f * 0.25f, 20.0f / 128.0f * 0.25f, 12.0f / 64.0f * 0.25f, 0.25f)),
+                     "a sprite whose divided coordinates stay on the first 64 columns does not reach page 401");
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(402u, 0.0f, 10.0f / 64.0f * 0.25f, 8.0f / 128.0f * 0.25f, 40.0f / 64.0f * 0.25f, 0.25f)),
+                     "T is divided by Q as well: row 40 lies on page 402 though 0.156 * 64 does not");
+            // Either vertex may hold the far corner.
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(401u, 70.0f / 128.0f * 0.25f, 12.0f / 64.0f * 0.25f, 0.0f, 10.0f / 64.0f * 0.25f, 0.25f)),
+                     "S of the first vertex is divided by its Q when it holds the far column");
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(402u, 8.0f / 128.0f * 0.25f, 40.0f / 64.0f * 0.25f, 0.0f, 10.0f / 64.0f * 0.25f, 0.25f)),
+                     "T of the first vertex is divided by its Q when it holds the far row");
+
+            // Clamping holds a read past the end on the last texel: of 33 rows, row 32 alone is on page 402.
+            GSPrimitiveBatch pastEnd = sprite(402u, 0.0f, 10.0f / 33.0f, 8.0f / 128.0f, 40.0f / 33.0f, 1.0f);
+            pastEnd.state.textureHeight = 33u;
+            t.IsTrue(GSCpuBackend::DrawsAlone(pastEnd), "a clamped sprite reading past the last row reads that row");
+
+            // Repeating: a range past the far edge wraps back onto the first columns, which are on page 400; one that stays
+            // inside reads only the columns it covers.
+            GSPrimitiveBatch wraps = sprite(400u, 70.0f / 128.0f, 10.0f / 64.0f, 140.0f / 128.0f, 12.0f / 64.0f, 1.0f);
+            wraps.state.context.clamp = 0ull;
+            t.IsTrue(GSCpuBackend::DrawsAlone(wraps), "a repeating sprite running past the far edge reads the columns it wraps onto");
+            GSPrimitiveBatch stays = sprite(400u, 70.0f / 128.0f, 10.0f / 64.0f, 120.0f / 128.0f, 12.0f / 64.0f, 1.0f);
+            stays.state.context.clamp = 0ull;
+            t.IsTrue(!GSCpuBackend::DrawsAlone(stays), "a repeating sprite that stays inside the texture reads only the columns it covers");
+        });
+
+        tc.Run("GS bounds the texels an FST sprite reads by how far its coordinates move per pixel", [](TestCase &t)
+        {
+            // A 128x64 texture at page 400 (page 401 holds columns 64..127 of the first 32 rows) sampled by a sprite two rows
+            // high whose whole-texel coordinates run from column u0 to u1 across w pixels, drawing depth at page 400.
+            auto sprite = [](bool linear, uint32_t u0, uint32_t u1, uint32_t w)
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                state.prim.type = GS_PRIM_SPRITE;
+                state.prim.tme = true;
+                state.prim.fst = true;
+                state.linearFilter = linear;
+                auto &ctx = state.context;
+                ctx.frame.fbp = 100u;
+                ctx.frame.fbw = 2u;
+                ctx.frame.psm = GS_PSM_CT32;
+                ctx.zbuf.zbp = 400u;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.zbuf.zmask = false;
+                ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                ctx.scissor = {0u, 127u, 0u, 63u};
+                ctx.tex0.tbp0 = 400u * 32u;
+                ctx.tex0.tbw = 2u;
+                ctx.tex0.psm = GS_PSM_CT32;
+                ctx.clamp = 0x5ull; // CLAMP on both axes
+                state.textureWidth = 128u;
+                state.textureHeight = 64u;
+                batch.vertexCount = 2u;
+                batch.vertices[1].x = static_cast<float>(w);
+                batch.vertices[1].y = 2.0f;
+                batch.vertices[0].u = static_cast<uint16_t>(u0 * 16u);
+                batch.vertices[0].v = static_cast<uint16_t>(10u * 16u);
+                batch.vertices[1].u = static_cast<uint16_t>(u1 * 16u);
+                batch.vertices[1].v = static_cast<uint16_t>(12u * 16u);
+                return batch;
+            };
+            auto onPage401 = [&sprite](bool linear, uint32_t u0, uint32_t u1, uint32_t w)
+            {
+                GSPrimitiveBatch batch = sprite(linear, u0, u1, w);
+                batch.state.context.zbuf.zbp = 401u;
+                return batch;
+            };
+
+            // One texel a pixel: the last pixel's bilinear read includes the texel at the last coordinate, column 64.
+            t.IsTrue(GSCpuBackend::DrawsAlone(onPage401(true, 10u, 64u, 54u)),
+                     "a bilinear 1:1 sprite reads the texel at its last coordinate, which lies on the page its depth writes");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(onPage401(true, 10u, 63u, 53u)),
+                     "a bilinear 1:1 sprite ending at column 63 stays on the first 64 columns");
+            // Magnified, the first pixel reads the texel before the first coordinate, column 63 here; 1:1 it never does.
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(true, 64u, 70u, 14u)),
+                     "a magnified bilinear sprite reads the texel below its first coordinate, which lies on the page its depth writes");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(true, 64u, 118u, 54u)),
+                     "a bilinear 1:1 sprite never reads below its first coordinate");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(false, 64u, 70u, 14u)),
+                     "nearest sampling never reads below the first coordinate, magnified or not");
+            // Just under a texel a pixel is not known to stay above the first coordinate, so the margin below it is kept.
+            t.IsTrue(GSCpuBackend::DrawsAlone(sprite(true, 64u, 118u, 55u)),
+                     "less than a texel a pixel keeps the margin below the first coordinate");
+            // Minified, the first pixel stays above the first coordinate.
+            t.IsTrue(!GSCpuBackend::DrawsAlone(sprite(true, 64u, 126u, 31u)),
+                     "more than a texel a pixel never reads below the first coordinate");
+            // The same down a column: two rows high, from row 30 to row 32, a bilinear 1:1 sprite reads row 32 at its last
+            // coordinate, which is on page 402 (rows 32..63 of the first 64 columns) where its depth is drawn; ending on row 31
+            // it stays on page 400.
+            GSPrimitiveBatch rowDown = sprite(true, 10u, 20u, 10u);
+            rowDown.vertices[0].v = static_cast<uint16_t>(30u * 16u);
+            rowDown.vertices[1].v = static_cast<uint16_t>(32u * 16u);
+            rowDown.state.context.zbuf.zbp = 402u;
+            t.IsTrue(GSCpuBackend::DrawsAlone(rowDown),
+                     "a bilinear 1:1 sprite reads the row at its last coordinate, which lies on the page its depth writes");
+            GSPrimitiveBatch rowStays = rowDown;
+            rowStays.vertices[0].v = static_cast<uint16_t>(29u * 16u);
+            rowStays.vertices[1].v = static_cast<uint16_t>(31u * 16u);
+            t.IsTrue(!GSCpuBackend::DrawsAlone(rowStays), "a bilinear 1:1 sprite ending on row 31 stays on the first 32 rows");
+        });
+
+        tc.Run("GS queues draws whose depth or colour is never touched even when the two buffers share pages", [](TestCase &t)
+        {
+            auto fill = []()
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                state.prim.type = GS_PRIM_SPRITE;
+                auto &ctx = state.context;
+                ctx.frame.fbp = 280u;
+                ctx.frame.fbw = 10u;
+                ctx.frame.psm = GS_PSM_CT24;
+                ctx.zbuf.zbp = 280u;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.zbuf.zmask = true;
+                ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                ctx.scissor = {0u, 639u, 0u, 447u};
+                batch.vertexCount = 2u;
+                batch.vertices[1].x = 640.0f;
+                batch.vertices[1].y = 448.0f;
+                return batch;
+            };
+            constexpr uint64_t kZte = 1ull << 16u;
+            constexpr uint64_t kAlphaNever = 1ull; // ATE with ATST = NEVER
+            constexpr uint64_t kDate = 1ull << 14u;
+
+            t.IsTrue(!GSCpuBackend::DrawsAlone(fill()), "a colour draw that neither tests nor writes depth may share pages with the depth buffer");
+
+            GSPrimitiveBatch writesBoth = fill();
+            writesBoth.state.context.zbuf.zmask = false;
+            t.IsTrue(GSCpuBackend::DrawsAlone(writesBoth), "colour and depth written to the same pages are drawn alone");
+
+            GSPrimitiveBatch testsDepth = fill();
+            testsDepth.state.context.test = (2ull << 17u) | kZte; // GEQUAL reads depth
+            t.IsTrue(GSCpuBackend::DrawsAlone(testsDepth), "a depth test reads the depth buffer, whose pages the colour draw writes");
+
+            GSPrimitiveBatch depthOnly = fill();
+            depthOnly.state.context.zbuf.zmask = false;
+            depthOnly.state.context.test = kAlphaNever | (2ull << 12u) | (3ull << 17u) | kZte; // AFAIL = ZB_ONLY
+            t.IsTrue(!GSCpuBackend::DrawsAlone(depthOnly), "a draw whose alpha test never passes and only updates depth never writes colour");
+
+            GSPrimitiveBatch keep = depthOnly;
+            keep.state.context.test = kAlphaNever | (0ull << 12u) | (3ull << 17u) | kZte; // AFAIL = KEEP
+            t.IsTrue(!GSCpuBackend::DrawsAlone(keep), "a draw whose alpha test never passes and keeps everything never writes colour");
+
+            GSPrimitiveBatch readsDestinationAlpha = depthOnly;
+            readsDestinationAlpha.state.context.test |= kDate;
+            t.IsTrue(GSCpuBackend::DrawsAlone(readsDestinationAlpha), "a destination alpha test reads the frame, which shares pages with the depth it writes");
+
+            GSPrimitiveBatch framebufferOnly = depthOnly;
+            framebufferOnly.state.context.test = kAlphaNever | (1ull << 12u) | (3ull << 17u) | kZte; // AFAIL = FB_ONLY
+            t.IsTrue(GSCpuBackend::DrawsAlone(framebufferOnly), "a failing alpha test that updates the frame still writes colour into the shared pages");
+
+            GSPrimitiveBatch passes = depthOnly;
+            passes.state.context.test = (3ull << 17u) | kZte | 1ull | (1ull << 1u); // ATE with ATST = ALWAYS
+            t.IsTrue(GSCpuBackend::DrawsAlone(passes), "an alpha test that can pass writes colour");
+        });
+
+        tc.Run("GS sizes the pages a draw touches by what it covers, not by its scissor", [](TestCase &t)
+        {
+            // A 32x448 strip that clears depth and alpha, under a scissor of the whole drawing area.
+            auto strip = [](uint32_t zbp)
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                state.prim.type = GS_PRIM_SPRITE;
+                auto &ctx = state.context;
+                ctx.frame.fbp = 0u;
+                ctx.frame.fbw = 10u;
+                ctx.frame.psm = GS_PSM_CT32;
+                ctx.frame.fbmsk = 0x00FFFFFFu;
+                ctx.zbuf.zbp = zbp;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.zbuf.zmask = false;
+                ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                ctx.scissor = {0u, 2047u, 0u, 2047u};
+                batch.vertexCount = 2u;
+                batch.vertices[1].x = 32.0f;
+                batch.vertices[1].y = 448.0f;
+                return batch;
+            };
+            t.IsTrue(!GSCpuBackend::DrawsAlone(strip(280u)), "a strip well clear of the depth buffer is queued whatever its scissor");
+            t.IsTrue(GSCpuBackend::DrawsAlone(strip(60u)), "a strip whose colour pages meet its depth pages is drawn alone");
+            GSPrimitiveBatch tight = strip(280u);
+            tight.state.context.scissor = {0u, 639u, 0u, 447u};
+            t.IsTrue(!GSCpuBackend::DrawsAlone(tight), "the same strip under a screen-sized scissor is queued too");
+            // 448 rows are exactly 14 pages of 32 rows: the colour pages of a strip on the second display buffer end at page
+            // 270, and the page where the depth buffer begins (280) is only reached by a pixel below the last row.
+            GSPrimitiveBatch pageEdge = strip(280u);
+            pageEdge.state.context.frame.fbp = 140u;
+            t.IsTrue(!GSCpuBackend::DrawsAlone(pageEdge),
+                     "a strip ending on the last row of a page does not reach the page below, where the depth buffer begins");
+            // Likewise 64 columns are exactly one page wide: the page to the right of the colour page holds the depth.
+            GSPrimitiveBatch columnEdge = strip(101u);
+            columnEdge.state.context.frame.fbp = 100u;
+            columnEdge.state.context.frame.fbw = 2u;
+            columnEdge.vertices[1].x = 64.0f;
+            columnEdge.vertices[1].y = 32.0f;
+            t.IsTrue(!GSCpuBackend::DrawsAlone(columnEdge),
+                     "a sprite ending on the last column of a page does not reach the page to its right");
+            // One more column or row does reach the next page, where the depth buffer begins.
+            GSPrimitiveBatch columnPast = columnEdge;
+            columnPast.vertices[1].x = 65.0f;
+            t.IsTrue(GSCpuBackend::DrawsAlone(columnPast), "a sprite one column into the next page meets the depth buffer that begins there");
+            GSPrimitiveBatch rowPast = strip(10u);
+            rowPast.vertices[1].y = 33.0f;
+            t.IsTrue(GSCpuBackend::DrawsAlone(rowPast), "a strip one row into the second page row meets the depth buffer that begins there");
+
+            // Where a sprite starts matters as much as where it ends. Take two pages across (fbw = 2): the colour of the
+            // first page row is pages 100 and 101 (columns 0..63 and 64..127) and that of the second 102 and 103, and the
+            // depth of the same pixels lies the same distance on from its own base.
+            auto box = [&strip](uint32_t zbp, float x0, float y0, float x1, float y1)
+            {
+                GSPrimitiveBatch batch = strip(zbp);
+                batch.state.context.frame.fbp = 100u;
+                batch.state.context.frame.fbw = 2u;
+                batch.vertices[0].x = x0;
+                batch.vertices[0].y = y0;
+                batch.vertices[1].x = x1;
+                batch.vertices[1].y = y1;
+                return batch;
+            };
+            // Columns 63 and 64: the colour of 64 is page 101, which is also where the depth of 63 is (zbp 101).
+            t.IsTrue(GSCpuBackend::DrawsAlone(box(101u, 63.0f, 0.0f, 65.0f, 32.0f)),
+                     "a sprite that starts on the last column of a page counts that column too");
+            // Rows 31 and 32: the colour of 31 is page 100, which is also where the depth of 32 is (zbp 98, two pages a row).
+            t.IsTrue(GSCpuBackend::DrawsAlone(box(98u, 0.0f, 31.0f, 64.0f, 33.0f)),
+                     "a sprite that starts on the last row of a page row counts that row too");
+            // From the first column or row of a page, nothing before it is touched: the colour of columns 64 and 65 is page 101
+            // and the depth of the same columns page 100 (zbp 99); the colour of rows 32..39 is page 102 and their depth page 100.
+            t.IsTrue(!GSCpuBackend::DrawsAlone(box(99u, 64.0f, 0.0f, 66.0f, 32.0f)),
+                     "a sprite starting on the first column of a page does not reach the page to its left");
+            t.IsTrue(!GSCpuBackend::DrawsAlone(box(98u, 0.0f, 32.0f, 64.0f, 40.0f)),
+                     "a sprite starting on the first row of a page row does not reach the page row above");
+            // The order of the two vertices does not matter.
+            t.IsTrue(GSCpuBackend::DrawsAlone(box(101u, 65.0f, 0.0f, 63.0f, 32.0f)),
+                     "a sprite whose vertices run right to left covers the same columns");
+            t.IsTrue(GSCpuBackend::DrawsAlone(box(98u, 0.0f, 33.0f, 64.0f, 31.0f)),
+                     "a sprite whose vertices run bottom to top covers the same rows");
+            // The drawing offset comes off both vertices before the pixels are known: with an offset of 8, vertices at columns
+            // 71 and 73 and rows 8 and 40 cover columns 63..64 and rows 0..31, as the box above; and rows 8 to 40 cover
+            // exactly one page row, leaving the page row below, where the depth would meet the colour, alone.
+            GSPrimitiveBatch shiftedColumns = box(101u, 71.0f, 8.0f, 73.0f, 40.0f);
+            shiftedColumns.state.context.xyoffset.ofx = 8u << 4u;
+            shiftedColumns.state.context.xyoffset.ofy = 8u << 4u;
+            t.IsTrue(GSCpuBackend::DrawsAlone(shiftedColumns), "the drawing offset comes off the first vertex before the columns are found");
+            GSPrimitiveBatch shiftedRows = box(98u, 0.0f, 8.0f, 64.0f, 40.0f);
+            shiftedRows.state.context.xyoffset.ofx = 0u;
+            shiftedRows.state.context.xyoffset.ofy = 8u << 4u;
+            t.IsTrue(!GSCpuBackend::DrawsAlone(shiftedRows), "the drawing offset comes off the last vertex before the rows are found");
+            // A sprite whose vertices coincide still covers a pixel, on a page that its depth shares; on the first column or
+            // row of a page it must not be taken for an empty box that ends before it starts.
+            t.IsTrue(GSCpuBackend::DrawsAlone(box(100u, 10.0f, 10.0f, 10.0f, 10.0f)), "a sprite with no extent still covers one pixel");
+            t.IsTrue(GSCpuBackend::DrawsAlone(box(100u, 64.0f, 10.0f, 64.0f, 10.0f)),
+                     "a sprite with no extent still covers one pixel on the first column of its page");
+            GSPrimitiveBatch oneWide = box(100u, 10.0f, 32.0f, 10.0f, 32.0f);
+            oneWide.state.context.frame.fbw = 1u; // pages one above the other: an empty box would end a whole page early
+            t.IsTrue(GSCpuBackend::DrawsAlone(oneWide),
+                     "a sprite with no extent still covers one pixel on the first row of its page row");
+        });
+
+        tc.Run("GS post-process style draws over aliased buffers draw the same queued as one at a time", [](TestCase &t)
+        {
+            // An offscreen buffer at page 280 is drawn and then copied onto the display buffers by sprites whose texture is
+            // declared 1024x1024 and whose depth buffer sits on the offscreen pages, while strips clear colour and depth
+            // under a scissor far larger than the screen and depth-free draws alias their own buffers. Which of these are
+            // queued together depends on page sets narrowed from each primitive's box, texture coordinates and depth and
+            // alpha tests; whatever is queued must draw what SetRasterThreads(1), which draws every primitive at once, leaves.
+            auto render = [](uint32_t threads, bool async)
+            {
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                uint32_t seed = 0xB011F00Du;
+                auto next = [&seed]()
+                {
+                    seed = seed * 1664525u + 1013904223u;
+                    return seed >> 8u;
+                };
+                for (uint8_t &byte : vram)
+                    byte = static_cast<uint8_t>(next());
+
+                std::vector<uint32_t> readback;
+                GSCpuBackend gs;
+                gs.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+                gs.SetRasterThreads(threads);
+                gs.SetAsync(async);
+
+                for (int i = 0; i < 240; ++i)
+                {
+                    GSPrimitiveBatch batch{};
+                    GSDrawState &state = batch.state;
+                    auto &ctx = state.context;
+                    state.prim.type = GS_PRIM_SPRITE;
+                    state.prim.abe = (next() % 3u) == 0u;
+                    ctx.frame.fbw = 10u;
+                    ctx.frame.psm = GS_PSM_CT32;
+                    ctx.zbuf.psm = GS_PSM_Z24;
+                    ctx.zbuf.zmask = true;
+                    ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                    ctx.scissor = {0u, 639u, 0u, 447u};
+                    ctx.alpha = 0x80ull << 32u | ((next() % 2u) != 0u ? 0x44u : 0x48u);
+                    ctx.tex0.tcc = 1u;
+                    ctx.tex0.tfx = static_cast<uint8_t>(next() % 2u);
+                    ctx.tex0.tbw = 10u;
+                    ctx.tex0.psm = GS_PSM_CT32;
+                    ctx.tex0.tbp0 = 280u * 32u;
+                    state.textureWidth = 1024u;
+                    state.textureHeight = 1024u;
+                    state.linearFilter = (next() % 2u) != 0u;
+                    state.prim.fst = (next() % 2u) != 0u;
+                    batch.vertexCount = 2u;
+
+                    const bool big = (next() % 14u) == 0u;
+                    const uint32_t w = big ? 640u : 8u + next() % 120u;
+                    const uint32_t h = big ? 448u : 8u + next() % 100u;
+                    const uint32_t x = big ? 0u : next() % (640u - w + 1u);
+                    const uint32_t y = big ? 0u : next() % (448u - h + 1u);
+                    auto setBox = [&batch](uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh)
+                    {
+                        batch.vertices[0].x = static_cast<float>(bx);
+                        batch.vertices[0].y = static_cast<float>(by);
+                        batch.vertices[1].x = static_cast<float>(bx + bw);
+                        batch.vertices[1].y = static_cast<float>(by + bh);
+                    };
+                    auto setSource = [&batch](uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, bool flip)
+                    {
+                        uint32_t u0 = sx, v0 = sy, u1 = sx + sw, v1 = sy + sh;
+                        if (flip)
+                            std::swap(u0, u1);
+                        GSVertex &a = batch.vertices[0];
+                        GSVertex &b = batch.vertices[1];
+                        a.u = static_cast<uint16_t>(u0 * 16u);
+                        a.v = static_cast<uint16_t>(v0 * 16u);
+                        b.u = static_cast<uint16_t>(u1 * 16u);
+                        b.v = static_cast<uint16_t>(v1 * 16u);
+                        a.s = static_cast<float>(u0) / 1024.0f;
+                        a.t = static_cast<float>(v0) / 1024.0f;
+                        b.s = static_cast<float>(u1) / 1024.0f;
+                        b.t = static_cast<float>(v1) / 1024.0f;
+                        a.q = 1.0f;
+                        b.q = 1.0f;
+                    };
+
+                    const uint32_t kind = next() % 10u;
+                    switch (kind)
+                    {
+                    case 0u: // flat draws into the offscreen buffer
+                    case 1u:
+                        ctx.frame.fbp = 280u;
+                        ctx.frame.psm = kind == 0u ? GS_PSM_CT24 : GS_PSM_CT32;
+                        ctx.zbuf.zbp = 420u;
+                        setBox(x, y, w, h);
+                        break;
+                    case 2u: // post-process copies of the offscreen buffer onto a display buffer
+                    case 3u:
+                    case 4u:
+                    {
+                        const uint32_t target = next() % 2u;
+                        const uint32_t depthAt = next() % 2u;
+                        const uint32_t wrap = next() % 3u;
+                        const bool magnify = (next() % 3u) == 0u;
+                        const bool flip = (next() % 5u) == 0u;
+                        const uint32_t sw = magnify ? std::max<uint32_t>(w / 2u, 1u) : w;
+                        const uint32_t sh = magnify ? std::max<uint32_t>(h / 2u, 1u) : h;
+                        const uint32_t sx = next() % (640u - sw + 1u);
+                        const uint32_t sy = next() % (448u - sh + 1u);
+                        state.prim.tme = true;
+                        ctx.frame.fbp = target != 0u ? 0u : 140u;
+                        ctx.zbuf.zbp = depthAt != 0u ? 280u : 420u;
+                        ctx.clamp = wrap == 0u ? 0ull : 0x5ull;
+                        setBox(x, y, w, h);
+                        setSource(sx, sy, sw, sh, flip);
+                        break;
+                    }
+                    case 5u: // draws that alias their own buffers: colour with no depth, or depth with no colour
+                        ctx.frame.fbp = 280u;
+                        ctx.frame.psm = GS_PSM_CT24;
+                        ctx.zbuf.zbp = 280u;
+                        if ((next() % 2u) != 0u)
+                        {
+                            ctx.zbuf.zmask = false;
+                            ctx.test = 1ull | (2ull << 12u) | (3ull << 17u) | (1ull << 16u); // ATE NEVER, AFAIL = ZB_ONLY, ZTST = GREATER
+                        }
+                        setBox(x, y, w, h);
+                        break;
+                    case 6u: // 32-pixel strips clearing depth and alpha under a scissor of the whole drawing area
+                    {
+                        const uint32_t target = next() % 2u;
+                        const uint32_t column = next() % 20u;
+                        const uint32_t mask = next() % 2u;
+                        ctx.frame.fbp = target != 0u ? 0u : 140u;
+                        ctx.zbuf.zbp = 280u;
+                        ctx.zbuf.zmask = false;
+                        ctx.scissor = {0u, 2047u, 0u, 2047u};
+                        ctx.frame.fbmsk = mask != 0u ? 0xFF000000u : 0u;
+                        setBox(32u * column, 0u, 32u, 448u);
+                        break;
+                    }
+                    case 8u: // whole-buffer copies of the first or last texels, 1:1 or magnified, which a repeating
+                    case 9u: // magnification reads below (wrapping to the far edge of the declared texture)
+                    {
+                        const bool magnify = kind == 9u;
+                        const uint32_t sw = magnify ? 320u : 640u;
+                        const uint32_t sh = magnify ? 224u : 448u;
+                        state.prim.tme = true;
+                        ctx.frame.fbp = (next() % 2u) != 0u ? 0u : 140u;
+                        ctx.zbuf.zbp = (next() % 2u) != 0u ? 280u : 420u;
+                        ctx.clamp = (next() % 2u) != 0u ? 0ull : 0x5ull;
+                        setBox(0u, 0u, 640u, 448u);
+                        const uint32_t sx = (next() % 2u) != 0u ? 0u : 640u - sw;
+                        const uint32_t sy = (next() % 2u) != 0u ? 0u : 448u - sh;
+                        setSource(sx, sy, sw, sh, (next() % 4u) == 0u);
+                        break;
+                    }
+                    default: // copies between the display buffers, and onto themselves
+                    {
+                        const bool inPlace = (next() % 3u) == 0u;
+                        const uint32_t sx = next() % (640u - w + 1u);
+                        const uint32_t sy = next() % (448u - h + 1u);
+                        state.prim.tme = true;
+                        ctx.frame.fbp = 140u;
+                        ctx.tex0.tbp0 = (inPlace ? 140u : 0u) * 32u;
+                        ctx.zbuf.zbp = 420u;
+                        ctx.clamp = 0x5ull;
+                        setBox(x, y, w, h);
+                        setSource(sx, sy, w, h, false);
+                        break;
+                    }
+                    }
+                    for (GSVertex &vertex : batch.vertices)
+                    {
+                        vertex.r = static_cast<uint8_t>(next());
+                        vertex.g = static_cast<uint8_t>(next());
+                        vertex.b = static_cast<uint8_t>(next());
+                        vertex.a = static_cast<uint8_t>(0x30u + next() % 0x50u);
+                        vertex.z = static_cast<double>(next() % 0xFFFFFFu);
+                    }
+                    gs.Submit(batch);
+
+                    if (i % 29 == 11)
+                    {
+                        const uint32_t base = (next() % 3u) * 140u * 32u;
+                        const uint32_t px = next() % 640u;
+                        const uint32_t py = next() % 448u;
+                        readback.push_back(gs.ReadVram(GS_PSM_CT32, base, 10u, px, py));
+                    }
+                }
+                std::vector<uint8_t> out;
+                gs.SnapshotVram(out);
+                for (uint32_t value : readback)
+                    out.insert(out.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + 4);
+                return out;
+            };
+
+            const std::vector<uint8_t> serial = render(1u, false);
+            t.IsTrue(serial == render(4u, false), "queued post-process draws must leave VRAM as drawing them one at a time does");
+            t.IsTrue(serial == render(3u, false), "any number of row ranges must leave VRAM as drawing them one at a time does");
+            t.IsTrue(serial == render(4u, true), "a GS thread must leave VRAM as drawing them one at a time does");
+        });
+
         tc.Run("GS thread presentation shows the frame finished at the latest vblank it reached", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
@@ -4281,6 +5036,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
                      "T8 CSM1 CLUT sampling should read CT32-uploaded palette entries through GS swizzled addressing");
@@ -4343,6 +5099,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
                      "T8 CSM1 should offset by CSA while CT32 ignores the fifth CSA bit");
@@ -4409,6 +5166,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
                      "CT16 CSM1 should retain CSA[4] instead of aliasing the upper palette onto the lower one");
@@ -4549,6 +5307,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
             uint32_t pixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
                      "TEX2 should override the active CLUT base and format state without requiring a new TEX0 write");
@@ -4614,6 +5373,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
             uint32_t pixel = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
                      "TEXCLUT should offset the CLUT lookup coordinates instead of always starting from the CLUT base");
@@ -4688,6 +5448,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, (16ull << 0));
             gs.writeRegister(GS_REG_XYZ2, (32ull << 0) | (16ull << 16));
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             const uint32_t redPixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             const uint32_t blackPixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 0u);
             t.Equals(redPixel, kExpectedRed,
@@ -4753,6 +5514,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
                      "TCC=0 MODULATE should still use texture RGB while sourcing alpha from the shaded vertex");
@@ -4815,6 +5577,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
                      "HIGHLIGHT should add the shaded vertex alpha into RGB and accumulate texture plus vertex alpha");
@@ -4877,6 +5640,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
                      "HIGHLIGHT2 should add the shaded vertex alpha into RGB while preserving the texture alpha");
@@ -4956,6 +5720,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_ST, packSt(0.0f, 0.0f));
                 gs.writeRegister(GS_REG_XYZ2, (0ull << 0) | (64ull << 16));
 
+                gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
             };
 
@@ -5041,6 +5806,7 @@ void register_ps2_gs_tests()
                 const float bottom = c01 + (c11 - c01) * fx;
                 return static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(top + (bottom - top) * fy)), 0, 255)) << shift;
             };
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             bool matches = true;
             for (int y = 0; y < 8; ++y)
                 for (int x = 0; x < 8; ++x)
@@ -5118,6 +5884,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_UV, uv);
                 gs.writeRegister(GS_REG_XYZ2, (32ull << 16));
 
+                gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
 
@@ -5206,6 +5973,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, packRgbaq(1.0f));
             gs.writeRegister(GS_REG_XYZ2, (64ull << 16));
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             const uint32_t pixel =
                 readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
             t.Equals(pixel, kHomogeneousTexel,
@@ -5408,6 +6176,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(420u, 420u));
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(102u, 420u));
 
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             bool sawFilledRow = false;
             for (uint32_t y = 6u; y <= 26u; ++y)
             {
@@ -5884,8 +6653,9 @@ void register_ps2_gs_tests()
                      "VSync callback should receive a positive tick value");
             t.Equals(g_gsSyncCallbackGp.load(std::memory_order_acquire), kGsCallbackGp,
                      "callback invocation should preserve the registered GP");
-            t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) >= 0x01F00000u,
-                     "callback invocation should use the reserved async stack pool");
+            const uint32_t callbackSp = g_gsSyncCallbackSp.load(std::memory_order_acquire);
+            t.IsTrue(callbackSp >= 0x00080000u && callbackSp < 0x00100000u,
+                     "callback invocation should use the reserved async stack pool below 1 MB");
             t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) != kGsCallbackCallerSp,
                      "callback invocation must not reuse the caller stack");
         });
@@ -6215,6 +6985,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixelHL = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixelHL, vram.data(), sizeof(pixelHL));
             t.Equals(pixelHL, kExpectedColorA,
                      "T4HL sampling should resolve through its own CLUT plane, unaffected by the co-resident T4HH nibble");
@@ -6238,6 +7009,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
             uint32_t pixelHH = 0u;
+            gs.writeRegister(GS_REG_FINISH, 0ull); // drawing may be batched until the GS is synchronized
             std::memcpy(&pixelHH, vram.data(), sizeof(pixelHH));
             t.Equals(pixelHH, kExpectedColorB,
                      "T4HH sampling should resolve through its own CLUT plane, unaffected by the co-resident T4HL nibble");
@@ -6361,6 +7133,194 @@ void register_ps2_gs_tests()
             }
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
+        });
+
+        tc.Run("bilinear texel blend matches the scalar float arithmetic for every weight", [](TestCase &t)
+        {
+            // What GSInternal::lerpTexels has to reproduce: each channel blended in floats, rounded half away from zero.
+            auto referenceChannel = [](uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, float fx, float fy) -> uint8_t
+            {
+                const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
+                const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
+                return GSInternal::clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
+            };
+            auto reference = [&](uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
+            {
+                uint32_t out = 0u;
+                for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+                    out |= static_cast<uint32_t>(referenceChannel(static_cast<uint8_t>(c00 >> shift), static_cast<uint8_t>(c10 >> shift),
+                                                                  static_cast<uint8_t>(c01 >> shift), static_cast<uint8_t>(c11 >> shift),
+                                                                  fx, fy))
+                           << shift;
+                return out;
+            };
+
+            uint32_t mismatches = 0u;
+            std::string firstMismatch;
+            auto check = [&](uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
+            {
+                const uint32_t got = GSInternal::lerpTexels(c00, c10, c01, c11, fx, fy);
+                const uint32_t want = reference(c00, c10, c01, c11, fx, fy);
+                if (got == want)
+                    return;
+                if (mismatches++ == 0u)
+                {
+                    char text[200];
+                    std::snprintf(text, sizeof(text), "c00=%08X c10=%08X c01=%08X c11=%08X fx=%.9g fy=%.9g got=%08X want=%08X",
+                                  c00, c10, c01, c11, static_cast<double>(fx), static_cast<double>(fy), got, want);
+                    firstMismatch = text;
+                }
+            };
+
+            // Weights of sixteenths make exact halves (a blend of 0 and 1 at one half must give 1, not 0), the rest
+            // sit right next to the edges and the half.
+            std::vector<float> weights;
+            for (uint32_t k = 0u; k <= 16u; ++k)
+                weights.push_back(static_cast<float>(k) / 16.0f);
+            weights.push_back(1.0f / 3.0f);
+            weights.push_back(0.4999999f);
+            weights.push_back(0.5000001f);
+            weights.push_back(0.999999f);
+            weights.push_back(1.0e-7f);
+
+            // Each lane sees every combination of corner values, in every corner (the rotation keeps lanes apart,
+            // so a swapped lane would show).
+            const uint32_t levels[] = {0u, 1u, 2u, 127u, 128u, 129u, 254u, 255u};
+            auto pack = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return a | (b << 8) | (c << 16) | (d << 24); };
+            for (uint32_t a : levels)
+                for (uint32_t b : levels)
+                    for (uint32_t c : levels)
+                        for (uint32_t d : levels)
+                        {
+                            const uint32_t c00 = pack(a, b, c, d);
+                            const uint32_t c10 = pack(b, c, d, a);
+                            const uint32_t c01 = pack(c, d, a, b);
+                            const uint32_t c11 = pack(d, a, b, c);
+                            for (float fx : weights)
+                                for (float fy : weights)
+                                    check(c00, c10, c01, c11, fx, fy);
+                        }
+
+            uint32_t state = 0x2545F491u;
+            auto next = [&state]()
+            {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                return state;
+            };
+            for (uint32_t i = 0u; i < 300000u; ++i)
+            {
+                const float fx = static_cast<float>(next() >> 8) / 16777216.0f;
+                const float fy = static_cast<float>(next() >> 8) / 16777216.0f;
+                check(next(), next(), next(), next(), fx, fy);
+            }
+
+            t.Equals(mismatches, 0u, "lerpTexels must give what the scalar lerpChannel computes; first mismatch: " + firstMismatch);
+        });
+
+        tc.Run("page bit sets match the bitset span arithmetic they replace", [](TestCase &t)
+        {
+            // The shift-based mask the queue used to build for each span.
+            auto referenceMask = [](uint32_t first, uint32_t count)
+            {
+                std::bitset<512> mask;
+                if (count == 0u)
+                    return mask;
+                if (count >= 512u)
+                    return mask.set();
+                mask.set();
+                mask >>= 512u - count;
+                if (first + count <= 512u)
+                    return mask << first;
+                return (mask << first) | (mask >> (512u - first));
+            };
+            auto wordOf = [](const std::bitset<512> &bits, uint32_t index)
+            {
+                return ((bits >> (index * 64u)) & std::bitset<512>(~0ull)).to_ullong();
+            };
+            auto sameBits = [&](const GSMem::PageBits &bits, const std::bitset<512> &expected)
+            {
+                for (uint32_t i = 0u; i < GSMem::PageBits::kWordCount; ++i)
+                {
+                    if (bits.words()[i] != wordOf(expected, i))
+                        return false;
+                }
+                return true;
+            };
+
+            // Every span a page range can describe: first page 0..511, count 0..512 (a count past the end wraps).
+            uint32_t markMismatches = 0u;
+            uint32_t firstBadFirst = 0u;
+            uint32_t firstBadCount = 0u;
+            for (uint32_t first = 0u; first < 512u; ++first)
+            {
+                for (uint32_t count = 0u; count <= 512u; ++count)
+                {
+                    GSMem::PageBits bits;
+                    bits.markSpan(first, count);
+                    if (!sameBits(bits, referenceMask(first, count)) && markMismatches++ == 0u)
+                    {
+                        firstBadFirst = first;
+                        firstBadCount = count;
+                    }
+                }
+            }
+            t.Equals(markMismatches, 0u, "markSpan(" + std::to_string(firstBadFirst) + ", " + std::to_string(firstBadCount) +
+                                             ") must set the pages the shifted mask sets");
+
+            // Overlap tests, set operations and single-page tests against random page sets: single pages, a few,
+            // and about half of them.
+            uint32_t state = 0x9E3779B9u;
+            auto next = [&state]()
+            {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                return state;
+            };
+            uint32_t anyMismatches = 0u;
+            uint32_t andMismatches = 0u;
+            uint32_t testMismatches = 0u;
+            for (uint32_t round = 0u; round < 600u; ++round)
+            {
+                GSMem::PageBits bits;
+                GSMem::PageBits other;
+                std::bitset<512> expected;
+                std::bitset<512> expectedOther;
+                const uint32_t density = round % 3u == 0u ? 1u : (round % 3u == 1u ? 5u : 256u);
+                for (uint32_t i = 0u; i < density; ++i)
+                {
+                    const uint32_t page = next() % 512u;
+                    bits.markSpan(page, 1u);
+                    expected.set(page);
+                    const uint32_t otherPage = next() % 512u;
+                    other.markSpan(otherPage, 1u);
+                    expectedOther.set(otherPage);
+                }
+                for (uint32_t page = 0u; page < 512u; ++page)
+                {
+                    if (bits.test(page) != expected.test(page))
+                        ++testMismatches;
+                }
+                if (!sameBits(bits & other, expected & expectedOther))
+                    ++andMismatches;
+                for (uint32_t i = 0u; i < 1500u; ++i)
+                {
+                    const uint32_t first = next() % 512u;
+                    const uint32_t count = (i % 4u == 0u) ? next() % 513u : (next() % 6u);
+                    if (bits.anyInSpan(first, count) != (expected & referenceMask(first, count)).any())
+                        ++anyMismatches;
+                }
+            }
+            t.Equals(testMismatches, 0u, "test(page) must read the page's bit");
+            t.Equals(andMismatches, 0u, "operator& must intersect the page sets");
+            t.Equals(anyMismatches, 0u, "anyInSpan must tell whether the set holds a page of the span");
+
+            GSMem::PageBits cleared;
+            cleared.markSpan(100u, 50u);
+            cleared.reset();
+            t.IsFalse(cleared.anyInSpan(0u, 512u), "reset must clear every page");
         });
     });
 }

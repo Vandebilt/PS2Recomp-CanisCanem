@@ -150,7 +150,15 @@ namespace ps2recomp
         case OPCODE_COP1:
             return m_codeGenerator.translateFPUInstruction(inst);
         case OPCODE_COP2:
-            return m_codeGenerator.translateVUInstruction(inst);
+        {
+            std::string text = m_codeGenerator.translateVUInstruction(inst);
+            // VF0 is hard-wired to (0,0,0,1): writes to it (e.g. "vsub.xyz vf0, ..." used only for its flags) are discarded by hardware.
+            if (text.find("ctx->vu0_vf[0] = ") != std::string::npos)
+            {
+                text += "\nctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);";
+            }
+            return text;
+        }
         case OPCODE_ADDI:
             if (inst.rt == 0)
                 return "// NOP (addi to $zero)";
@@ -211,6 +219,10 @@ namespace ps2recomp
                 inst.rt,
                 genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), "bits"));
         case OPCODE_LDC2:
+            if (inst.rt == 0)
+            {
+                return "// lqc2 vf0: VF0 is hard-wired to (0,0,0,1), the load is discarded";
+            }
             return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_SDC2:
             return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";

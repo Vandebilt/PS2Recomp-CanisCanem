@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "Pad.h"
+#include "Helpers/PadKeyboard.h"
 
 namespace ps2_stubs
 {
@@ -166,7 +167,8 @@ namespace ps2_stubs
             // Keyboard mapping (PS2 -> keys):
             // D-Pad: arrows, Square/Cross/Circle/Triangle: Z/X/C/V
             // L1/R1: Q/E, L2/R2: 1/3, Start/Select: Enter/RightShift
-            // L3/R3: LeftCtrl/RightCtrl, Analog left: WASD
+            // L3/R3: LeftCtrl/RightCtrl, Analog left: WASD (hold LeftShift to walk instead of run),
+            // Analog right (camera): IJKL
             setButton(state, kPadBtnUp, IsKeyDown(KEY_UP));
             setButton(state, kPadBtnDown, IsKeyDown(KEY_DOWN));
             setButton(state, kPadBtnLeft, IsKeyDown(KEY_LEFT));
@@ -192,21 +194,22 @@ namespace ps2_stubs
                 return;
             }
 
-            float ax = 0.0f;
-            float ay = 0.0f;
-            if (IsKeyDown(KEY_D))
-                ax += 1.0f;
-            if (IsKeyDown(KEY_A))
-                ax -= 1.0f;
-            if (IsKeyDown(KEY_S))
-                ay += 1.0f;
-            if (IsKeyDown(KEY_W))
-                ay -= 1.0f;
-
+            const bool walk = IsKeyDown(KEY_LEFT_SHIFT);
+            const float ax = padKeyboardAxis(IsKeyDown(KEY_A), IsKeyDown(KEY_D), walk);
+            const float ay = padKeyboardAxis(IsKeyDown(KEY_W), IsKeyDown(KEY_S), walk);
             if (ax != 0.0f || ay != 0.0f)
             {
                 state.lx = axisToByte(ax);
                 state.ly = axisToByte(ay);
+            }
+
+            // The right stick turns the camera; a gamepad's own right stick keeps working when no key is held.
+            const float cx = padKeyboardAxis(IsKeyDown(KEY_J), IsKeyDown(KEY_L), false);
+            const float cy = padKeyboardAxis(IsKeyDown(KEY_I), IsKeyDown(KEY_K), false);
+            if (cx != 0.0f || cy != 0.0f)
+            {
+                state.rx = axisToByte(cx);
+                state.ry = axisToByte(cy);
             }
         }
 

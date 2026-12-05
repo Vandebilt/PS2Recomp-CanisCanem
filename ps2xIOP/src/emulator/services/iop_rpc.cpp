@@ -148,10 +148,25 @@ namespace ps2x::iop::detail
         case 10:
         case 11:
         case 14: // InitRpc
-        case 15:
         case 16:
             setV0(0);
             return true;
+        case 15: // sceSifBindRpc(client, sid, mode)
+        {
+            // The EE answers with the server's descriptor, or leaves the client unbound so the module retries.
+            constexpr uint32_t kClientBuffer = 0x14u;
+            constexpr uint32_t kClientCallbackBuffer = 0x18u;
+            constexpr uint32_t kClientServer = 0x24u;
+            const uint32_t client = cpu.gpr[4];
+            EeRpcServer server{};
+            if (!m_host.findEeRpcServer(cpu.gpr[5], server))
+                server = {};
+            m_memory.write32(client + kClientBuffer, server.buffer);
+            m_memory.write32(client + kClientCallbackBuffer, server.callbackBuffer);
+            m_memory.write32(client + kClientServer, server.serverData);
+            setV0(0);
+            return true;
+        }
         case 12: // sceSifSendCmd
         case 13: // isceSifSendCmd
         {
