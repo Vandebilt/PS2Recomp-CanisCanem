@@ -439,6 +439,16 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
+# VU1 microprograms translated ahead of time (tools/vu1gen.py writes the sources from a capture of the game). Pass them as
+# -DPS2X_VU1_PROGRAM_SOURCES="vu1_prog_<hash>.cpp;...;vu1_programs_register.cpp"; without them every program runs in the
+# interpreter, which gives the same results (PS2X_VU1_COMPILED=0 selects that at run time).
+set(PS2X_VU1_PROGRAM_SOURCES "" CACHE STRING "Generated VU1 microprogram sources (tools/vu1gen.py)")
+if(PS2X_VU1_PROGRAM_SOURCES)
+    target_sources(ps2_runtime PRIVATE ${PS2X_VU1_PROGRAM_SOURCES})
+    set_source_files_properties(${PS2X_VU1_PROGRAM_SOURCES} PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")
+endif()
+
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
 )

@@ -110,21 +110,21 @@ static inline void vuStoreMaskedReg(void *dst, __m128 value, uint8_t dest)
 #endif
 
 // Instruction field extraction helpers
-static inline uint8_t DEST(uint32_t i) { return (uint8_t)((i >> 21) & 0xF); }
-static inline uint8_t FT(uint32_t i) { return (uint8_t)((i >> 16) & 0x1F); }
-static inline uint8_t FS(uint32_t i) { return (uint8_t)((i >> 11) & 0x1F); }
-static inline uint8_t FD(uint32_t i) { return (uint8_t)((i >> 6) & 0x1F); }
-static inline uint8_t BC(uint32_t i) { return (uint8_t)(i & 0x3); }
+static constexpr uint8_t DEST(uint32_t i) { return (uint8_t)((i >> 21) & 0xF); }
+static constexpr uint8_t FT(uint32_t i) { return (uint8_t)((i >> 16) & 0x1F); }
+static constexpr uint8_t FS(uint32_t i) { return (uint8_t)((i >> 11) & 0x1F); }
+static constexpr uint8_t FD(uint32_t i) { return (uint8_t)((i >> 6) & 0x1F); }
+static constexpr uint8_t BC(uint32_t i) { return (uint8_t)(i & 0x3); }
 
 // Lower instruction field helpers
-static inline uint8_t LIT(uint32_t i) { return (uint8_t)((i >> 16) & 0x1F); }
-static inline uint8_t LIS(uint32_t i) { return (uint8_t)((i >> 11) & 0x1F); }
-static inline uint8_t LID(uint32_t i) { return (uint8_t)((i >> 6) & 0x1F); }
-static inline uint8_t VIT(uint32_t i) { return (uint8_t)((i >> 16) & 0xF); }
-static inline uint8_t VIS(uint32_t i) { return (uint8_t)((i >> 11) & 0xF); }
-static inline uint8_t VID(uint32_t i) { return (uint8_t)((i >> 6) & 0xF); }
-static inline int16_t IMM11(uint32_t i) { return (int16_t)(int32_t)((int32_t)(i << 21) >> 21); }
-static inline int16_t IMM15(uint32_t i)
+static constexpr uint8_t LIT(uint32_t i) { return (uint8_t)((i >> 16) & 0x1F); }
+static constexpr uint8_t LIS(uint32_t i) { return (uint8_t)((i >> 11) & 0x1F); }
+static constexpr uint8_t LID(uint32_t i) { return (uint8_t)((i >> 6) & 0x1F); }
+static constexpr uint8_t VIT(uint32_t i) { return (uint8_t)((i >> 16) & 0xF); }
+static constexpr uint8_t VIS(uint32_t i) { return (uint8_t)((i >> 11) & 0xF); }
+static constexpr uint8_t VID(uint32_t i) { return (uint8_t)((i >> 6) & 0xF); }
+static constexpr int16_t IMM11(uint32_t i) { return (int16_t)(int32_t)((int32_t)(i << 21) >> 21); }
+static constexpr int16_t IMM15(uint32_t i)
 {
     uint32_t lo11 = i & 0x7FF;
     uint32_t hi4 = (i >> 21) & 0xF;
@@ -180,343 +180,71 @@ inline void VU1Interpreter::applyDestAcc(const float *result, uint8_t dest)
     applyDest(m_state.acc, result, dest);
 }
 
-// Common lower instructions: loads and stores, the integer ALU, simple branches and the flag reads. Returns true
-// when `instr` was one of them and has been executed; execLower handles everything else. Kept in this header so
-// the pair loop can inline it and skip the heavy prologue of execLower.
-inline bool VU1Interpreter::execLowerHot(uint32_t instr, uint8_t *vuData, uint32_t dataSize)
+// ---- Pair scheduler pieces defined here (not in ps2_vu1_core.cpp) so that generated programs can inline them.
+
+// Appends a flag event that issues now and becomes visible kFmacLatency cycles later; the caller fills in
+// the effect. A full ring is first drained of the events that already became visible.
+PS2X_VU1_FORCEINLINE VU1Interpreter::FlagEvent &VU1Interpreter::newFlagEvent()
 {
-    const uint32_t pcMask = microAddressMask();
-    switch ((instr >> 25) & 0x7Fu)
-    {
-    case 0x00: // LQ (Load Quadword from VU data memory)
-    {
-        uint8_t it = FT(instr);  // VF destination
-        uint8_t is = VIS(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-        {
-            float tmp[4];
-            std::memcpy(tmp, vuData + addr, 16);
-            applyDest(m_state.vf[it], tmp, dest);
-        }
-        return true;
-    }
-    case 0x01: // SQ (Store Quadword to VU data memory)
-    {
-        uint8_t is = FS(instr);  // VF source
-        uint8_t it = VIT(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[it] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-            vuStoreMasked(vuData + addr, m_state.vf[is], dest);
-        return true;
-    }
-    case 0x08: // IADDIU
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = (int16_t)(instr & 0x7FF) | ((instr >> 10) & 0x7800);
-        if (it != 0)
-            m_state.vi[it] = (int16_t)(m_state.vi[is] + imm);
-        return true;
-    }
-    case 0x09: // ISUBIU
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = (int16_t)(instr & 0x7FF) | ((instr >> 10) & 0x7800);
-        if (it != 0)
-            m_state.vi[it] = (int16_t)(m_state.vi[is] - imm);
-        return true;
-    }
-    case 0x10: // FCEQ
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip & 0xFFFFFF) == imm24) ? 1 : 0;
-        return true;
-    }
-    case 0x12: // FCAND
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip & imm24) != 0) ? 1 : 0;
-        return true;
-    }
-    case 0x13: // FCOR
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip | imm24) == 0xFFFFFF) ? 1 : 0;
-        return true;
-    }
-    case 0x14: // FSEQ
-    {
-        const uint8_t it = VIT(instr);
-        const uint16_t imm12 = static_cast<uint16_t>((((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu));
-        if (it != 0)
-            m_state.vi[it] = ((m_state.status & 0xFFFu) == imm12) ? 1 : 0;
-        return true;
-    }
-    case 0x16: // FSAND
-    {
-        const uint8_t it = VIT(instr);
-        const uint16_t imm12 = static_cast<uint16_t>((((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu));
-        if (it != 0)
-            m_state.vi[it] = static_cast<int32_t>((m_state.status & 0xFFFu) & imm12);
-        return true;
-    }
-    case 0x17: // FSOR
-    {
-        const uint8_t it = VIT(instr);
-        const uint16_t imm12 = static_cast<uint16_t>((((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu));
-        if (it != 0)
-            m_state.vi[it] = static_cast<int32_t>((m_state.status & 0xFFFu) | imm12);
-        return true;
-    }
-    case 0x18: // FMEQ
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        if (it != 0)
-            m_state.vi[it] = ((m_state.mac & 0xFFFF) == (uint32_t)(uint16_t)m_state.vi[is]) ? 1 : 0;
-        return true;
-    }
-    case 0x1A: // FMAND
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        if (it != 0)
-            m_state.vi[it] = (int32_t)(m_state.mac & (uint32_t)(uint16_t)m_state.vi[is]);
-        return true;
-    }
-    case 0x1B: // FMOR
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        if (it != 0)
-            m_state.vi[it] = (int32_t)(m_state.mac | (uint32_t)(uint16_t)m_state.vi[is]);
-        return true;
-    }
-    case 0x1C: // FCGET
-    {
-        const uint8_t it = VIT(instr);
-        if (it != 0)
-            m_state.vi[it] = static_cast<int32_t>(m_state.clip & 0x0FFFu);
-        return true;
-    }
-    case 0x20: // B (unconditional branch)
-    {
-        int16_t imm = IMM11(instr);
-        uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
-        return true;
-    }
-    case 0x28: // IBEQ
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) == (int16_t)readBranchVi(it))
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return true;
-    }
-    case 0x29: // IBNE
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) != (int16_t)readBranchVi(it))
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return true;
-    }
-    case 0x2C: // IBLTZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) < 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return true;
-    }
-    case 0x2D: // IBGTZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) > 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return true;
-    }
-    case 0x2E: // IBLEZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) <= 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return true;
-    }
-    case 0x2F: // IBGEZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) >= 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
-        return true;
-    }
+    if (m_flagTail - m_flagHead >= kFlagRingSize)
+        syncFlags(m_cycle);
+    FlagEvent &event = m_flagRing[m_flagTail & (kFlagRingSize - 1u)];
+    ++m_flagTail;
+    event.readyCycle = m_cycle + kFmacLatency;
+    return event;
+}
 
-    case 0x40:
-    {
-        const uint8_t funct = instr & 0x3Fu;
-        const uint8_t vfT = FT(instr);
-        const uint8_t vfS = FS(instr);
-        const uint8_t viT = VIT(instr);
-        const uint8_t viS = VIS(instr);
-        const uint8_t viD = VID(instr);
-        const uint8_t dest = (instr >> 21) & 0xF;
+// Queues the MAC/status flag update of an FMAC operation (four-cycle FMAC timeline).
+PS2X_VU1_FORCEINLINE void VU1Interpreter::pushFmacFlags(uint8_t dest, uint32_t mac, uint32_t status, uint32_t extraSticky)
+{
+    if (dest == 0u)
+        return;
 
-        switch (funct)
-        {
-        case 0x30: // IADD
-            if (viD != 0)
-                m_state.vi[viD] = (int16_t)(m_state.vi[viS] + m_state.vi[viT]);
-            return true;
-        case 0x31: // ISUB
-            if (viD != 0)
-                m_state.vi[viD] = (int16_t)(m_state.vi[viS] - m_state.vi[viT]);
-            return true;
-        case 0x32: // IADDI
-        {
-            int16_t imm5 = (int16_t)((int32_t)((instr >> 6) & 0x1F) << 27 >> 27);
-            if (viT != 0)
-                m_state.vi[viT] = (int16_t)(m_state.vi[viS] + imm5);
-            return true;
-        }
-        case 0x34: // IAND
-            if (viD != 0)
-                m_state.vi[viD] = m_state.vi[viS] & m_state.vi[viT];
-            return true;
-        case 0x35: // IOR
-            if (viD != 0)
-                m_state.vi[viD] = m_state.vi[viS] | m_state.vi[viT];
-            return true;
+    FlagEvent &event = newFlagEvent();
+    event.mac = mac;
+    event.status = status;
+    event.extraSticky = static_cast<uint8_t>(extraSticky);
+    event.writesMac = true;
+    event.writesStatus = true;
+    event.writesSticky = false;
+    event.writesClip = false;
+}
 
-        case 0x3C:
-        case 0x3D:
-        case 0x3E:
-        case 0x3F:
-        {
-            // Dobie decodes this as (instr & 3) | ((instr >> 4) & 0x7C).
-            const uint8_t funct2 = (uint8_t)((instr & 0x3u) | ((instr >> 4) & 0x7Cu));
-            switch (funct2)
-            {
-            case 0x30: // MOVE
-            {
-                float tmp[4];
-                std::memcpy(tmp, m_state.vf[vfS], 16);
-                applyDest(m_state.vf[vfT], tmp, dest);
-                return true;
-            }
-            case 0x31: // MR32 (rotate right by 32 bits = shift xyzw -> yzwx)
-            {
-                float tmp[4] = {m_state.vf[vfS][1], m_state.vf[vfS][2], m_state.vf[vfS][3], m_state.vf[vfS][0]};
-                applyDest(m_state.vf[vfT], tmp, dest);
-                return true;
-            }
-            case 0x34: // LQI (Load Quadword, post-increment)
-            {
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                {
-                    float tmp[4];
-                    std::memcpy(tmp, vuData + addr, 16);
-                    applyDest(m_state.vf[vfT], tmp, dest);
-                }
-                if (viS != 0)
-                    m_state.vi[viS] = (int16_t)(m_state.vi[viS] + 1);
-                return true;
-            }
-            case 0x35: // SQI (Store Quadword, post-increment)
-            {
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viT]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                    vuStoreMasked(vuData + addr, m_state.vf[vfS], dest);
-                if (viT != 0)
-                    m_state.vi[viT] = (int16_t)(m_state.vi[viT] + 1);
-                return true;
-            }
-            case 0x36: // LQD (Load Quadword, pre-decrement)
-            {
-                if (viS != 0)
-                    m_state.vi[viS] = (int16_t)(m_state.vi[viS] - 1);
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                {
-                    float tmp[4];
-                    std::memcpy(tmp, vuData + addr, 16);
-                    applyDest(m_state.vf[vfT], tmp, dest);
-                }
-                return true;
-            }
-            case 0x37: // SQD (Store Quadword, pre-decrement)
-            {
-                if (viT != 0)
-                    m_state.vi[viT] = (int16_t)(m_state.vi[viT] - 1);
-                uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viT]) * 16u;
-                addr &= (dataSize - 1);
-                if (addr + 16 <= dataSize)
-                    vuStoreMasked(vuData + addr, m_state.vf[vfS], dest);
-                return true;
-            }
-            default:
-                return false;
-            }
-        }
-        default:
-            return false;
-        }
-    }
-    default:
-        return false;
-    }
+PS2X_VU1_FORCEINLINE void VU1Interpreter::afterCycleAdvance()
+{
+    // Pipeline results become visible at the cycle boundary before PATH1 consumes its next qword from
+    // VU memory. Most cycles have nothing due, which one comparison establishes.
+    if (m_cycle >= m_nextEvent)
+        commitReadyPipelines();
+    if (m_xgkick.active)
+        progressXgkick();
+}
+
+// Advances past the cycle in which a pair issued, recording the register writes that pair started.
+PS2X_VU1_FORCEINLINE void VU1Interpreter::advancePairCycle(const std::array<uint64_t, 3> &issuedWrites)
+{
+    m_writeSlots[m_cycle & 3u] = issuedWrites;
+    ++m_cycle;
+    afterCycleAdvance();
+}
+
+// True when a register the pair reads has a write in flight. Forced inline: left to the heuristic, the compiler called it
+// out of line from most pairs of the generated programs (10 % of the replay), where the read masks are constants.
+PS2X_VU1_FORCEINLINE bool VU1Interpreter::registersBlock(const DecodedInstructionPair &decoded) const
+{
+    const uint32_t cycle = static_cast<uint32_t>(m_cycle);
+    const std::array<uint64_t, 3> &issuedLast = m_writeSlots[(cycle - 1u) & 3u];
+    const std::array<uint64_t, 3> &issuedTwoAgo = m_writeSlots[(cycle - 2u) & 3u];
+    const std::array<uint64_t, 3> &issuedThreeAgo = m_writeSlots[(cycle - 3u) & 3u];
+    return ((decoded.readLanes[0] & (issuedLast[0] | issuedTwoAgo[0] | issuedThreeAgo[0])) |
+            (decoded.readLanes[1] & (issuedLast[1] | issuedTwoAgo[1] | issuedThreeAgo[1])) |
+            (decoded.readLanes[2] & (issuedLast[2] | issuedTwoAgo[2] | issuedThreeAgo[2]))) != 0u;
+}
+
+inline void VU1Interpreter::noteRegisterWriteVisibleAt(uint64_t cycle)
+{
+    if (cycle > m_registerWriteHorizon)
+        m_registerWriteHorizon = cycle;
 }
 
 #endif

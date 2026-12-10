@@ -3,8 +3,10 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "ps2_vu1_ops.h"
 
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <cmath>
 #include <cstdio>
@@ -12,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <vector>
 #include <ps2_log.h>
 
 #if defined(_MSC_VER)
@@ -47,38 +50,17 @@ namespace
 
 void VU1Interpreter::addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes)
 {
-    if (lanes == 0u)
-        return;
-    for (uint32_t index = 0; index < usage.vfReadCount; ++index)
-    {
-        if (usage.vfRead[index].reg == reg)
-        {
-            usage.vfRead[index].lanes |= lanes;
-            return;
-        }
-    }
-    if (usage.vfReadCount < usage.vfRead.size())
-        usage.vfRead[usage.vfReadCount++] = {reg, lanes};
+    VU1FmacOps::addVfRead(usage, reg, lanes);
 }
 
 void VU1Interpreter::addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes)
 {
-    if (reg == 0u || lanes == 0u)
-        return;
-    if (usage.vfWrite.reg == 0u)
-        usage.vfWrite = {reg, lanes};
-    else if (usage.vfWrite.reg == reg)
-        usage.vfWrite.lanes |= lanes;
+    VU1FmacOps::addVfWrite(usage, reg, lanes);
 }
 
 uint8_t VU1Interpreter::vfReadLanes(const InstructionUsage &usage, uint8_t reg)
 {
-    for (uint32_t index = 0; index < usage.vfReadCount; ++index)
-    {
-        if (usage.vfRead[index].reg == reg)
-            return usage.vfRead[index].lanes;
-    }
-    return 0u;
+    return VU1FmacOps::vfReadLanes(usage, reg);
 }
 
 VU1Interpreter::VU1Interpreter(Unit unit)
@@ -238,18 +220,6 @@ uint8_t VU1Interpreter::normalizeFmacExactResult(float &value,
     return flags;
 }
 
-// Appends a flag event that issues now and becomes visible kFmacLatency cycles later; the caller fills in
-// the effect. A full ring is first drained of the events that already became visible.
-PS2X_VU1_FORCEINLINE VU1Interpreter::FlagEvent &VU1Interpreter::newFlagEvent()
-{
-    if (m_flagTail - m_flagHead >= kFlagRingSize)
-        syncFlags(m_cycle);
-    FlagEvent &event = m_flagRing[m_flagTail & (kFlagRingSize - 1u)];
-    ++m_flagTail;
-    event.readyCycle = m_cycle + kFmacLatency;
-    return event;
-}
-
 void VU1Interpreter::applyFlagEvent(const FlagEvent &event)
 {
     if (event.writesMac)
@@ -276,22 +246,6 @@ void VU1Interpreter::syncFlags(uint64_t cycle)
         applyFlagEvent(event);
         ++m_flagHead;
     }
-}
-
-// Queues the MAC/status flag update of an FMAC operation (four-cycle FMAC timeline).
-PS2X_VU1_FORCEINLINE void VU1Interpreter::pushFmacFlags(uint8_t dest, uint32_t mac, uint32_t status, uint32_t extraSticky)
-{
-    if (dest == 0u)
-        return;
-
-    FlagEvent &event = newFlagEvent();
-    event.mac = mac;
-    event.status = status;
-    event.extraSticky = static_cast<uint8_t>(extraSticky);
-    event.writesMac = true;
-    event.writesStatus = true;
-    event.writesSticky = false;
-    event.writesClip = false;
 }
 
 void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
@@ -343,267 +297,6 @@ void VU1Interpreter::finishFmac(float *dst, float result[4], const long double e
     updateFmacFlags(laneFlags, dest, extraSticky);
     applyDest(dst != nullptr ? dst : m_state.acc, result, dest);
 }
-
-#if defined(PS2X_VU1_FAST_FMAC)
-namespace
-{
-    // Bit c of the result is set when lane c of (lo = lanes 0-1, hi = lanes 2-3) holds a magnitude
-    // inside [FLT_MIN, FLT_MAX], i.e. neither a zero, an underflow nor an overflow condition.
-    inline uint32_t vuInRangeMask(__m128d lo, __m128d hi)
-    {
-        const __m128d absMask = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
-        const __m128d minValue = _mm_set1_pd(static_cast<double>(FLT_MIN));
-        const __m128d maxValue = _mm_set1_pd(static_cast<double>(FLT_MAX));
-        const __m128d absLo = _mm_and_pd(lo, absMask);
-        const __m128d absHi = _mm_and_pd(hi, absMask);
-        const __m128d okLo = _mm_and_pd(_mm_cmpge_pd(absLo, minValue), _mm_cmple_pd(absLo, maxValue));
-        const __m128d okHi = _mm_and_pd(_mm_cmpge_pd(absHi, minValue), _mm_cmple_pd(absHi, maxValue));
-        return static_cast<uint32_t>(_mm_movemask_pd(okLo)) | (static_cast<uint32_t>(_mm_movemask_pd(okHi)) << 2);
-    }
-
-    // Bit c of the result is the sign of lane c.
-    inline uint32_t vuSignMask(__m128d lo, __m128d hi)
-    {
-        return static_cast<uint32_t>(_mm_movemask_pd(lo)) | (static_cast<uint32_t>(_mm_movemask_pd(hi)) << 2);
-    }
-
-    // The DEST nibble puts x in bit 3 and w in bit 0; the lane masks above put component 0 in bit 0.
-    // The mapping is a 4-bit reversal, so one table serves both directions.
-    constexpr uint8_t kReverseNibble[16] = {0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE,
-                                            0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF};
-}
-#endif
-
-#if defined(PS2X_VU1_FAST_FMAC)
-namespace
-{
-    // |x| as integer bits, for the range tests below.
-    inline __m128i vuAbsBits(__m128 value)
-    {
-        return _mm_and_si128(_mm_castps_si128(value), _mm_set1_epi32(0x7FFFFFFF));
-    }
-
-    // Lanes holding a normal float below FLT_MAX: FLT_MIN <= |x| < FLT_MAX.
-    inline __m128i vuNormalFloatMask(__m128i absBits)
-    {
-        return _mm_and_si128(_mm_cmpgt_epi32(absBits, _mm_set1_epi32(0x007FFFFF)),
-                             _mm_cmplt_epi32(absBits, _mm_set1_epi32(0x7F7FFFFF)));
-    }
-
-    inline uint32_t vuLaneBits(__m128i mask)
-    {
-        return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(mask)));
-    }
-
-    struct FmacEntry
-    {
-        uint8_t op;
-        uint8_t src;
-    };
-    constexpr uint8_t kFmacNone = 0xFFu;
-    constexpr uint8_t kFmacSourceQ = 4u;      // VU1Interpreter::kFmacSrcQ
-    constexpr uint8_t kFmacSourceI = 5u;      // VU1Interpreter::kFmacSrcI
-    constexpr uint8_t kFmacSourceVector = 6u; // VU1Interpreter::kFmacSrcVector
-
-    // FMAC operation selected by the opcode (direct group) or the special selector (the *A forms use the same
-    // numbers as the plain ones): FmacOp numbers are Add 0, Sub 1, Mul 2, Madd 3, Msub 4.
-    constexpr std::array<FmacEntry, 0x2E> makeFmacTable()
-    {
-        std::array<FmacEntry, 0x2E> table{};
-        for (auto &entry : table)
-            entry = {kFmacNone, 0u};
-        for (uint8_t bc = 0; bc < 4u; ++bc)
-        {
-            table[0x00u + bc] = {0u, bc};
-            table[0x04u + bc] = {1u, bc};
-            table[0x08u + bc] = {3u, bc};
-            table[0x0Cu + bc] = {4u, bc};
-            table[0x18u + bc] = {2u, bc};
-        }
-        table[0x1C] = {2u, kFmacSourceQ};
-        table[0x1E] = {2u, kFmacSourceI};
-        table[0x20] = {0u, kFmacSourceQ};
-        table[0x21] = {3u, kFmacSourceQ};
-        table[0x22] = {0u, kFmacSourceI};
-        table[0x23] = {3u, kFmacSourceI};
-        table[0x24] = {1u, kFmacSourceQ};
-        table[0x25] = {4u, kFmacSourceQ};
-        table[0x26] = {1u, kFmacSourceI};
-        table[0x27] = {4u, kFmacSourceI};
-        table[0x28] = {0u, kFmacSourceVector};
-        table[0x29] = {3u, kFmacSourceVector};
-        table[0x2A] = {2u, kFmacSourceVector};
-        table[0x2C] = {1u, kFmacSourceVector};
-        table[0x2D] = {4u, kFmacSourceVector};
-        return table;
-    }
-    constexpr std::array<FmacEntry, 0x2E> kFmacTable = makeFmacTable();
-}
-
-// Float-domain FMAC execution.
-//
-// The reference evaluation classifies every enabled lane from an "exact" double-precision value E: a zero, an
-// underflow (|E| < FLT_MIN) or an overflow (|E| > FLT_MAX) sets Z/U/O flags and rewrites the lane, anything
-// else keeps the float result r and only sets S for a negative lane. Operands are normalised (no denormals, no
-// Inf/NaN) and the run truncates, so for ADD/SUB/MUL r = RTZ(E) and the class can be read off r:
-//  - r normal (FLT_MIN <= |r| < FLT_MAX): E lies in [|r|, |r| + ulp) and is in range too, with the sign of r.
-//  - r zero: E is zero for ADD/SUB (a nonzero sum of two floats is a multiple of 2^-149 and cannot truncate to
-//    zero) and for MUL when an operand is zero (otherwise the product underflowed).
-//  - anything else (denormal, FLT_MAX, ...) takes the exact path.
-// MADD/MSUB evaluate acc +- RTZ(vs * b), which differs from E = acc +- exact(vs * b) by less than 2^-23 of the
-// float product P. The lane is accepted when P is a normal float (or exactly zero because an operand is) and
-// the result is at least 2 FLT_MIN, below 2^127 and not more than 2^20 times smaller than P: E then has the
-// class and sign of r. A zero product leaves the result equal to ACC, which is zero or normal. The Z and S
-// conditions of the product feed the sticky status bits.
-// The function either handles the whole operation or returns false before changing anything.
-struct VU1FmacOps
-{
-    using FmacOp = VU1Interpreter::FmacOp;
-
-    static PS2X_VU1_FORCEINLINE bool fast(VU1Interpreter &vu, FmacOp op, float *dst, __m128 vsv, __m128 bv,
-                                          const float *accRaw, uint8_t dest)
-    {
-        if (!vu.m_floatFmacOk)
-            return false;
-
-        const bool accumulate = op == FmacOp::Madd || op == FmacOp::Msub;
-        const __m128 zero = _mm_setzero_ps();
-        __m128 accv = zero;
-        __m128 product = zero;
-        __m128 res;
-        switch (op)
-        {
-        case FmacOp::Add:
-            res = _mm_add_ps(vsv, bv);
-            break;
-        case FmacOp::Sub:
-            res = _mm_sub_ps(vsv, bv);
-            break;
-        case FmacOp::Mul:
-            res = _mm_mul_ps(vsv, bv);
-            break;
-        case FmacOp::Madd:
-            accv = vuNormalizeFour(_mm_loadu_ps(accRaw));
-            product = _mm_mul_ps(vsv, bv);
-            res = _mm_add_ps(accv, product);
-            break;
-        default:
-            accv = vuNormalizeFour(_mm_loadu_ps(accRaw));
-            product = _mm_mul_ps(vsv, bv);
-            res = _mm_sub_ps(accv, product);
-            break;
-        }
-
-        const uint32_t enabled = kReverseNibble[dest & 0xFu];
-        const __m128i absR = vuAbsBits(res);
-        __m128i laneOk;
-        __m128i zeroLane;
-        __m128i prodZero = _mm_setzero_si128();
-        if (!accumulate)
-        {
-            __m128i resultZero = _mm_cmpeq_epi32(absR, _mm_setzero_si128());
-            if (op == FmacOp::Mul)
-            {
-                // A zero product of nonzero operands is an underflow, not a zero.
-                resultZero = _mm_and_si128(resultZero, _mm_castps_si128(_mm_or_ps(_mm_cmpeq_ps(vsv, zero), _mm_cmpeq_ps(bv, zero))));
-            }
-            zeroLane = resultZero;
-            laneOk = _mm_or_si128(vuNormalFloatMask(absR), resultZero);
-        }
-        else
-        {
-            prodZero = _mm_castps_si128(_mm_or_ps(_mm_cmpeq_ps(vsv, zero), _mm_cmpeq_ps(bv, zero)));
-            const __m128i accZero = _mm_castps_si128(_mm_cmpeq_ps(accv, zero));
-            const __m128i absP = vuAbsBits(product);
-            const __m128i margin = _mm_and_si128(_mm_cmpgt_epi32(absR, _mm_set1_epi32(0x00FFFFFF)),
-                                                 _mm_cmplt_epi32(absR, _mm_set1_epi32(0x7F000000)));
-            const __m128i shallow = _mm_cmpgt_epi32(_mm_add_epi32(_mm_srli_epi32(absR, 23), _mm_set1_epi32(21)),
-                                                    _mm_srli_epi32(absP, 23));
-            const __m128i viaProduct = _mm_and_si128(_mm_and_si128(vuNormalFloatMask(absP), margin), shallow);
-            zeroLane = _mm_and_si128(prodZero, accZero);
-            laneOk = _mm_or_si128(_mm_or_si128(viaProduct, _mm_andnot_si128(accZero, prodZero)), zeroLane);
-        }
-        if ((vuLaneBits(laneOk) & enabled) != enabled)
-            return false;
-
-        const uint32_t negative = static_cast<uint32_t>(_mm_movemask_ps(res)) & enabled;
-        const uint32_t zeros = vuLaneBits(zeroLane) & enabled;
-        uint32_t extraSticky = 0u;
-        if (accumulate)
-        {
-            extraSticky = ((vuLaneBits(prodZero) & enabled) != 0u ? 1u : 0u) |
-                          ((static_cast<uint32_t>(_mm_movemask_ps(product)) & enabled) != 0u ? 2u : 0u);
-        }
-        vu.pushFmacFlags(dest,
-                         static_cast<uint32_t>(kReverseNibble[zeros]) | (static_cast<uint32_t>(kReverseNibble[negative]) << 4),
-                         (zeros != 0u ? 1u : 0u) | (negative != 0u ? 2u : 0u),
-                         extraSticky);
-        vuStoreMaskedReg(dst != nullptr ? dst : vu.m_state.acc, res, dest);
-        return true;
-    }
-
-    // Fills in the fmac* fields of a decoded pair when its upper half is a plain FMAC.
-    static void classify(VU1Interpreter::DecodedInstructionPair &decoded)
-    {
-        const uint32_t instr = decoded.upper;
-        const uint32_t op = instr & 0x3Fu;
-        uint32_t index;
-        bool toAcc;
-        if (op < 0x2Eu)
-        {
-            index = op;
-            toAcc = false;
-        }
-        else if (op >= 0x3Cu)
-        {
-            index = (instr & 0x3u) | ((instr >> 4) & 0x7Cu);
-            toAcc = true;
-            if (index >= kFmacTable.size())
-                return;
-        }
-        else
-        {
-            return;
-        }
-        const FmacEntry entry = kFmacTable[index];
-        if (entry.op == kFmacNone)
-            return;
-        decoded.fmacValid = true;
-        decoded.fmacToAcc = toAcc;
-        decoded.fmacOp = entry.op;
-        decoded.fmacSrc = entry.src;
-        decoded.fmacFs = FS(instr);
-        decoded.fmacFt = FT(instr);
-        decoded.fmacFd = FD(instr);
-        decoded.fmacDest = DEST(instr);
-    }
-
-    static PS2X_VU1_FORCEINLINE void execute(VU1Interpreter &vu, const VU1Interpreter::DecodedInstructionPair &decoded)
-    {
-        const VU1State &state = vu.m_state;
-        const __m128 vsv = vuNormalizeFour(_mm_loadu_ps(state.vf[decoded.fmacFs]));
-        __m128 bv;
-        switch (decoded.fmacSrc)
-        {
-        case VU1Interpreter::kFmacSrcQ:
-            bv = _mm_set1_ps(vuNormalizeScalar(state.q));
-            break;
-        case VU1Interpreter::kFmacSrcI:
-            bv = _mm_set1_ps(vuNormalizeScalar(state.i));
-            break;
-        case VU1Interpreter::kFmacSrcVector:
-            bv = vuNormalizeFour(_mm_loadu_ps(state.vf[decoded.fmacFt]));
-            break;
-        default:
-            bv = _mm_set1_ps(vuNormalizeScalar(state.vf[decoded.fmacFt][decoded.fmacSrc]));
-            break;
-        }
-        float *dst = decoded.fmacToAcc ? vu.m_state.acc : vu.m_state.vf[decoded.fmacFd];
-        if (!fast(vu, static_cast<FmacOp>(decoded.fmacOp), dst, vsv, bv, state.acc, decoded.fmacDest))
-            vu.execUpper(decoded.upper);
-    }
-};
-#endif
 
 // Lane-wise FMAC operation: vs and b are already normalized, b[c * bStride] is the second operand of
 // lane c (bStride 0 broadcasts a single value such as a bc lane, Q or I). `acc` is the raw ACC and
@@ -1164,28 +857,10 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     m_xgkick.issueCycle = m_cycle;
 }
 
-PS2X_VU1_FORCEINLINE void VU1Interpreter::afterCycleAdvance()
-{
-    // Pipeline results become visible at the cycle boundary before PATH1 consumes its next qword from
-    // VU memory. Most cycles have nothing due, which one comparison establishes.
-    if (m_cycle >= m_nextEvent)
-        commitReadyPipelines();
-    if (m_xgkick.active)
-        progressXgkick();
-}
-
 void VU1Interpreter::advanceOneCycle()
 {
     // run() publishes the cycle count in m_state.cycles when it returns.
     m_writeSlots[m_cycle & 3u] = {}; // nothing issued in this cycle
-    ++m_cycle;
-    afterCycleAdvance();
-}
-
-// Advances past the cycle in which a pair issued, recording the register writes that pair started.
-PS2X_VU1_FORCEINLINE void VU1Interpreter::advancePairCycle(const std::array<uint64_t, 3> &issuedWrites)
-{
-    m_writeSlots[m_cycle & 3u] = issuedWrites;
     ++m_cycle;
     afterCycleAdvance();
 }
@@ -1211,87 +886,9 @@ void VU1Interpreter::flushPipelines()
         advanceOneCycle();
 }
 
-namespace
-{
-    // Sets the lanes of VF register `reg` selected by `lanes` (x in bit 3 ... w in bit 0) in a register board.
-    inline void addVfLanesToBoard(std::array<uint64_t, 3> &board, uint8_t reg, uint8_t lanes)
-    {
-        uint32_t nibble = 0u;
-        for (uint32_t component = 0; component < 4u; ++component)
-        {
-            if ((lanes & laneForComponent(component)) != 0u)
-                nibble |= 1u << component;
-        }
-        board[reg >> 4] |= static_cast<uint64_t>(nibble) << ((reg & 15u) * 4u);
-    }
-}
-
-// Merges the register reads and writes of both halves of a pair into the lane boards the scheduler tests.
 void VU1Interpreter::summarizeHazards(DecodedInstructionPair &decoded)
 {
-    const InstructionUsage *usages[2] = {
-        &decoded.upperUsage,
-        &decoded.lowerUsage};
-    decoded.readLanes = {};
-    decoded.writeLanes = {};
-    decoded.viClearMask = 0;
-    decoded.writesVf = false;
-    decoded.needsSpecialReadyCheck = false;
-    for (const InstructionUsage *usage : usages)
-    {
-        for (uint32_t index = 0; index < usage->vfReadCount; ++index)
-        {
-            const VfAccess &access = usage->vfRead[index];
-            // VF00 is never written, so it never has a write in flight.
-            if (access.reg == 0u || (access.lanes & 0xFu) == 0u)
-                continue;
-            addVfLanesToBoard(decoded.readLanes, access.reg, access.lanes);
-        }
-        decoded.readLanes[2] |= static_cast<uint64_t>(usage->viRead & 0xFFFEu);
-    }
-
-    // Every VF write has the FMAC latency (the FMAC operations, loads, moves and register reads); the lower
-    // half's write is dropped when the upper half writes the same register.
-    const VfAccess upperWrite = decoded.upperUsage.vfWrite;
-    if (upperWrite.reg != 0u && (upperWrite.lanes & 0xFu) != 0u)
-    {
-        addVfLanesToBoard(decoded.writeLanes, upperWrite.reg, upperWrite.lanes);
-        decoded.writesVf = true;
-    }
-    const VfAccess lowerWrite = decoded.lowerUsage.vfWrite;
-    if (lowerWrite.reg != 0u && decoded.suppressedLowerVf != lowerWrite.reg && (lowerWrite.lanes & 0xFu) != 0u)
-    {
-        addVfLanesToBoard(decoded.writeLanes, lowerWrite.reg, lowerWrite.lanes);
-        decoded.writesVf = true;
-    }
-    // VI writes either complete before the next pair issues (latency 1) or are the four-cycle loads.
-    if (decoded.viWriteReg != 0u)
-    {
-        if (decoded.viWriteLatency > 1u)
-            decoded.writeLanes[2] |= 1ull << decoded.viWriteReg;
-        else
-            decoded.viClearMask = static_cast<uint16_t>(1u << decoded.viWriteReg);
-    }
-
-    // Conditions calculatePairReadyCycle derives from pipeline occupancy rather than register readiness.
-    const InstructionUsage &lower = decoded.lowerUsage;
-    if (lower.pipeline == PipelineFdiv || lower.pipeline == PipelineEfu || lower.pipeline == PipelineXgkick ||
-        lower.waitQ || lower.waitP)
-    {
-        decoded.needsSpecialReadyCheck = true;
-    }
-}
-
-// True when a register the pair reads has a write in flight.
-bool VU1Interpreter::registersBlock(const DecodedInstructionPair &decoded) const
-{
-    const uint32_t cycle = static_cast<uint32_t>(m_cycle);
-    const std::array<uint64_t, 3> &issuedLast = m_writeSlots[(cycle - 1u) & 3u];
-    const std::array<uint64_t, 3> &issuedTwoAgo = m_writeSlots[(cycle - 2u) & 3u];
-    const std::array<uint64_t, 3> &issuedThreeAgo = m_writeSlots[(cycle - 3u) & 3u];
-    return ((decoded.readLanes[0] & (issuedLast[0] | issuedTwoAgo[0] | issuedThreeAgo[0])) |
-            (decoded.readLanes[1] & (issuedLast[1] | issuedTwoAgo[1] | issuedThreeAgo[1])) |
-            (decoded.readLanes[2] & (issuedLast[2] | issuedTwoAgo[2] | issuedThreeAgo[2]))) != 0u;
+    VU1FmacOps::summarizeHazards(decoded);
 }
 
 uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
@@ -1332,526 +929,152 @@ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &d
     return ready;
 }
 
-void VU1Interpreter::noteRegisterWriteVisibleAt(uint64_t cycle)
-{
-    if (cycle > m_registerWriteHorizon)
-        m_registerWriteHorizon = cycle;
-}
-
 VU1Interpreter::InstructionUsage VU1Interpreter::decodeUpperUsage(uint32_t upper) const
 {
-    InstructionUsage usage;
-    usage.pipeline = PipelineFmac;
-    usage.latency = kFmacLatency;
-
-    const uint8_t op = static_cast<uint8_t>(upper & 0x3Fu);
-    const uint8_t dest = DEST(upper);
-    const uint8_t fs = FS(upper);
-    const uint8_t ft = FT(upper);
-    const uint8_t fd = FD(upper);
-
-    if (op == 0x2Eu)
-    {
-        // OPMSUB: the dest field only selects the result lanes. The cross product itself reads the xyz
-        // lanes of fs, ft and ACC, and the w lanes of fs and ft feed the sticky product flags.
-        addVfRead(usage, fs, 0xFu);
-        addVfRead(usage, ft, 0xFu);
-        addVfWrite(usage, fd, dest);
-        usage.accRead = 0xEu;
-        return usage;
-    }
-
-    if (op <= 0x2Fu)
-    {
-        addVfRead(usage, fs, dest);
-        addVfWrite(usage, fd, dest);
-        if (op <= 0x1Bu)
-            addVfRead(usage, ft, laneForComponent(op & 3u));
-        else if (op >= 0x28u)
-            addVfRead(usage, ft, dest);
-        if (op == 0x08u || op == 0x09u || op == 0x0Au || op == 0x0Bu ||
-            op == 0x0Cu || op == 0x0Du || op == 0x0Eu || op == 0x0Fu ||
-            op == 0x21u || op == 0x23u || op == 0x25u || op == 0x27u ||
-            op == 0x29u || op == 0x2Du)
-        {
-            usage.accRead = dest;
-        }
-        return usage;
-    }
-
-    if (op >= 0x3Cu)
-    {
-        const uint8_t special = static_cast<uint8_t>((upper & 3u) | ((upper >> 4) & 0x7Cu));
-        const bool writesAcc =
-            special <= 0x0Fu ||
-            (special >= 0x18u && special <= 0x1Cu) ||
-            special == 0x1Eu ||
-            (special >= 0x20u && special <= 0x2Au) ||
-            (special >= 0x2Cu && special <= 0x2Eu);
-        if (writesAcc)
-        {
-            if (special == 0x2Eu)
-            {
-                // OPMULA: reads fs and ft like OPMSUB (see above); its result goes to the dest lanes of ACC.
-                addVfRead(usage, fs, 0xFu);
-                addVfRead(usage, ft, 0xFu);
-            }
-            else
-            {
-                addVfRead(usage, fs, dest);
-                if (special <= 0x1Bu)
-                    addVfRead(usage, ft, laneForComponent(special & 3u));
-                else if ((special >= 0x28u && special <= 0x2Du))
-                    addVfRead(usage, ft, dest);
-            }
-            usage.accWrite = dest;
-            if ((special >= 0x08u && special <= 0x0Fu) ||
-                special == 0x21u || special == 0x23u || special == 0x25u ||
-                special == 0x27u || special == 0x29u || special == 0x2Du)
-            {
-                usage.accRead = dest;
-            }
-        }
-        else if (special >= 0x10u && special <= 0x17u)
-        {
-            addVfRead(usage, fs, dest);
-            addVfWrite(usage, ft, dest);
-        }
-        else if (special == 0x1Du)
-        {
-            addVfRead(usage, fs, dest);
-            addVfWrite(usage, ft, dest);
-        }
-        else if (special == 0x1Fu)
-        {
-            addVfRead(usage, fs, 0xEu);
-            addVfRead(usage, ft, 0x1u);
-            usage.writesClip = true;
-        }
-        else if (special != 0x2Fu && special != 0x30u)
-        {
-            usage.reserved = true;
-        }
-        return usage;
-    }
-
-    usage.reserved = true;
-    return usage;
+    return VU1FmacOps::decodeUpperUsage(upper);
 }
 
 VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower) const
 {
-    InstructionUsage usage;
-    if (lower == 0u || lower == 0x8000033Cu)
-        return usage;
-
-    const uint8_t opHi = static_cast<uint8_t>((lower >> 25) & 0x7Fu);
-    const uint8_t vfT = FT(lower);
-    const uint8_t vfS = FS(lower);
-    const uint8_t viT = VIT(lower);
-    const uint8_t viS = VIS(lower);
-    const uint8_t viD = VID(lower);
-    const uint8_t dest = DEST(lower);
-    auto readVi = [&](uint8_t reg)
-    {
-        if (reg != 0u)
-            usage.viRead |= static_cast<uint16_t>(1u << reg);
-    };
-    auto writeVi = [&](uint8_t reg)
-    {
-        if (reg != 0u)
-            usage.viWrite |= static_cast<uint16_t>(1u << reg);
-    };
-
-    switch (opHi)
-    {
-    case 0x00:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 4u;
-        readVi(viS);
-        addVfWrite(usage, vfT, dest);
-        return usage;
-    case 0x01:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 1u;
-        readVi(viT);
-        addVfRead(usage, vfS, dest);
-        return usage;
-    case 0x04:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 4u;
-        readVi(viS);
-        writeVi(viT);
-        return usage;
-    case 0x05:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 1u;
-        readVi(viS);
-        readVi(viT);
-        return usage;
-    case 0x08:
-    case 0x09:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        usage.delaysNextBranchRead = true;
-        readVi(viS);
-        writeVi(viT);
-        return usage;
-    case 0x10:
-    case 0x12:
-    case 0x13:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        usage.readsClip = true;
-        writeVi(1u);
-        return usage;
-    case 0x11:
-        usage.pipeline = PipelineFmac;
-        usage.latency = kFmacLatency;
-        usage.writesClip = true;
-        return usage;
-    case 0x14:
-    case 0x16:
-    case 0x17:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        writeVi(viT);
-        return usage;
-    case 0x15:
-        usage.pipeline = PipelineFmac;
-        usage.latency = kFmacLatency;
-        return usage;
-    case 0x18:
-    case 0x1A:
-    case 0x1B:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        readVi(viS);
-        writeVi(viT);
-        return usage;
-    case 0x1C:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        usage.readsClip = true;
-        writeVi(viT);
-        return usage;
-    case 0x20:
-        usage.pipeline = PipelineBranch;
-        return usage;
-    case 0x21:
-        usage.pipeline = PipelineBranch;
-        usage.latency = 1u;
-        writeVi(viT);
-        return usage;
-    case 0x24:
-        usage.pipeline = PipelineBranch;
-        readVi(viS);
-        return usage;
-    case 0x25:
-        usage.pipeline = PipelineBranch;
-        usage.latency = 1u;
-        readVi(viS);
-        writeVi(viT);
-        return usage;
-    case 0x28:
-    case 0x29:
-        usage.pipeline = PipelineBranch;
-        readVi(viS);
-        readVi(viT);
-        return usage;
-    case 0x2C:
-    case 0x2D:
-    case 0x2E:
-    case 0x2F:
-        usage.pipeline = PipelineBranch;
-        readVi(viS);
-        return usage;
-    case 0x40:
-        break;
-    default:
-        usage.reserved = true;
-        return usage;
-    }
-
-    const uint8_t direct = static_cast<uint8_t>(lower & 0x3Fu);
-    if (direct == 0x30u || direct == 0x31u || direct == 0x34u || direct == 0x35u)
-    {
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        usage.delaysNextBranchRead = true;
-        readVi(viS);
-        readVi(viT);
-        writeVi(viD);
-        return usage;
-    }
-    if (direct == 0x32u)
-    {
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        usage.delaysNextBranchRead = true;
-        readVi(viS);
-        writeVi(viT);
-        return usage;
-    }
-    if (direct < 0x3Cu)
-    {
-        usage.reserved = true;
-        return usage;
-    }
-
-    const uint8_t special = static_cast<uint8_t>((lower & 3u) | ((lower >> 4) & 0x7Cu));
-    switch (special)
-    {
-    case 0x30:
-    case 0x31:
-        usage.pipeline = PipelineFmac;
-        usage.latency = 4u;
-        addVfRead(usage, vfS, special == 0x31u ? 0xFu : dest);
-        addVfWrite(usage, vfT, dest);
-        break;
-    case 0x34:
-    case 0x36:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 4u;
-        usage.viLatency = 1u;
-        usage.delaysNextBranchRead = true;
-        readVi(viS);
-        writeVi(viS);
-        addVfWrite(usage, vfT, dest);
-        break;
-    case 0x35:
-    case 0x37:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 1u;
-        usage.delaysNextBranchRead = true;
-        readVi(viT);
-        writeVi(viT);
-        addVfRead(usage, vfS, dest);
-        break;
-    case 0x38:
-        usage.pipeline = PipelineFdiv;
-        usage.latency = 7u;
-        addVfRead(usage, vfS, laneForComponent((lower >> 21) & 3u));
-        addVfRead(usage, vfT, laneForComponent((lower >> 23) & 3u));
-        break;
-    case 0x39:
-        usage.pipeline = PipelineFdiv;
-        usage.latency = 7u;
-        addVfRead(usage, vfT, laneForComponent((lower >> 23) & 3u));
-        break;
-    case 0x3A:
-        usage.pipeline = PipelineFdiv;
-        usage.latency = 13u;
-        addVfRead(usage, vfS, laneForComponent((lower >> 21) & 3u));
-        addVfRead(usage, vfT, laneForComponent((lower >> 23) & 3u));
-        break;
-    case 0x3B:
-        usage.pipeline = PipelineFdiv;
-        usage.waitQ = true;
-        break;
-    case 0x3C:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        usage.delaysNextBranchRead = true;
-        addVfRead(usage, vfS, laneForComponent((lower >> 21) & 3u));
-        writeVi(viT);
-        break;
-    case 0x3D:
-        usage.pipeline = PipelineFmac;
-        usage.latency = 4u;
-        readVi(viS);
-        addVfWrite(usage, vfT, dest);
-        break;
-    case 0x3E:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 4u;
-        readVi(viS);
-        writeVi(viT);
-        break;
-    case 0x3F:
-        usage.pipeline = PipelineLsu;
-        usage.latency = 1u;
-        readVi(viS);
-        readVi(viT);
-        break;
-    case 0x40:
-    case 0x41:
-        usage.pipeline = PipelineFmac;
-        usage.latency = 4u;
-        addVfWrite(usage, vfT, dest);
-        break;
-    case 0x42:
-    case 0x43:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        addVfRead(usage, vfS, laneForComponent((lower >> 21) & 3u));
-        break;
-    case 0x64:
-        if (m_unit == Unit::VU0)
-        {
-            usage.reserved = true;
-            break;
-        }
-        usage.pipeline = PipelineFmac;
-        usage.latency = 4u;
-        addVfWrite(usage, vfT, dest);
-        break;
-    case 0x68:
-    case 0x69:
-        usage.pipeline = PipelineIalu;
-        usage.latency = 1u;
-        writeVi(viT);
-        break;
-    case 0x6C:
-        if (m_unit == Unit::VU0)
-        {
-            usage.reserved = true;
-            break;
-        }
-        usage.pipeline = PipelineXgkick;
-        usage.latency = 2u;
-        readVi(viS);
-        break;
-    case 0x70:
-    case 0x71:
-    case 0x72:
-    case 0x73:
-    case 0x74:
-    case 0x75:
-    case 0x76:
-    case 0x77:
-    case 0x78:
-    case 0x79:
-    case 0x7A:
-    case 0x7C:
-    case 0x7D:
-        if (m_unit == Unit::VU0)
-        {
-            usage.reserved = true;
-            break;
-        }
-        usage.pipeline = PipelineEfu;
-        switch (special)
-        {
-        case 0x70:
-            usage.latency = 11u;
-            break;
-        case 0x71:
-        case 0x72:
-        case 0x77:
-            usage.latency = 18u;
-            break;
-        case 0x73:
-            usage.latency = 24u;
-            break;
-        case 0x74:
-        case 0x75:
-        case 0x7C:
-            usage.latency = 54u;
-            break;
-        case 0x76:
-        case 0x78:
-        case 0x7A:
-            usage.latency = 12u;
-            break;
-        case 0x79:
-            usage.latency = 29u;
-            break;
-        case 0x7D:
-            usage.latency = 44u;
-            break;
-        default:
-            break;
-        }
-        if (special >= 0x70u && special <= 0x73u)
-            addVfRead(usage, vfS, 0xEu);
-        else if (special == 0x74u)
-            addVfRead(usage, vfS, 0xCu);
-        else if (special == 0x75u)
-            addVfRead(usage, vfS, 0xAu);
-        else if (special == 0x76u)
-            addVfRead(usage, vfS, 0xFu);
-        else
-            addVfRead(usage, vfS, laneForComponent((lower >> 21) & 3u));
-        break;
-    case 0x7B:
-        if (m_unit == Unit::VU0)
-        {
-            usage.reserved = true;
-            break;
-        }
-        usage.pipeline = PipelineEfu;
-        usage.waitP = true;
-        break;
-    default:
-        usage.reserved = true;
-        break;
-    }
-    return usage;
+    return VU1FmacOps::decodeLowerUsage(lower, m_unit == Unit::VU0);
 }
 
 VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const
 {
-    DecodedInstructionPair decoded;
-    std::memcpy(&decoded.lower, vuCode + pc, sizeof(decoded.lower));
-    std::memcpy(&decoded.upper, vuCode + pc + sizeof(decoded.lower), sizeof(decoded.upper));
-    decoded.iBit = (decoded.upper & 0x80000000u) != 0u;
-    decoded.eBit = (decoded.upper & 0x40000000u) != 0u;
-    decoded.mBit = (decoded.upper & 0x20000000u) != 0u;
-    decoded.dBit = (decoded.upper & 0x10000000u) != 0u;
-    decoded.tBit = (decoded.upper & 0x08000000u) != 0u;
-    decoded.upperUsage = decodeUpperUsage(decoded.upper);
-    if (!decoded.iBit)
-        decoded.lowerUsage = decodeLowerUsage(decoded.lower);
+    uint32_t lower = 0;
+    uint32_t upper = 0;
+    std::memcpy(&lower, vuCode + pc, sizeof(lower));
+    std::memcpy(&upper, vuCode + pc + sizeof(lower), sizeof(upper));
+    return VU1FmacOps::decodePair(lower, upper, m_unit == Unit::VU0);
+}
 
-    if ((decoded.lowerUsage.viWrite & 0xFFFEu) != 0u)
-    {
-        decoded.viWriteReg = static_cast<uint8_t>(lowestSetBit(static_cast<uint32_t>(decoded.lowerUsage.viWrite) & 0xFFFEu));
-        decoded.viWriteLatency = decoded.lowerUsage.viLatency != 0u ? decoded.lowerUsage.viLatency : decoded.lowerUsage.latency;
-    }
-    if (!decoded.iBit)
-    {
-        // FCEQ/FCAND/FCOR/FCGET, FSEQ/FSAND/FSOR, FMEQ/FMAND/FMOR read the clip, status or MAC flags.
-        switch ((decoded.lower >> 25) & 0x7Fu)
-        {
-        case 0x10:
-        case 0x12:
-        case 0x13:
-        case 0x14:
-        case 0x16:
-        case 0x17:
-        case 0x18:
-        case 0x1A:
-        case 0x1B:
-        case 0x1C:
-            decoded.readsFlags = true;
-            break;
-        default:
-            break;
-        }
-    }
-
-    const uint8_t upperWriteReg = decoded.upperUsage.vfWrite.reg;
-    if (upperWriteReg != 0u && (vfReadLanes(decoded.lowerUsage, upperWriteReg) != 0u || decoded.lowerUsage.vfWrite.reg == upperWriteReg))
-    {
-        decoded.upperVfShadowReg = upperWriteReg;
-        if (decoded.lowerUsage.vfWrite.reg == upperWriteReg)
-            decoded.suppressedLowerVf = upperWriteReg;
-    }
-    summarizeHazards(decoded);
-#if defined(PS2X_VU1_FAST_FMAC)
-    VU1FmacOps::classify(decoded);
+// ---- Microprograms translated ahead of time (ps2_vu1_ops.h, tools/vu1gen.py) -------------------------------------
+// The generated sources define vu1RegisterGeneratedPrograms(); without them the weak default does nothing and every
+// program runs in the interpreter. A program is selected by the hash of the whole 16 KB micro memory image, which is
+// computed when the decode cache is rebuilt (that is, once per upload of microcode), never per run.
+#if defined(_MSC_VER)
+extern "C" void vu1RegisterGeneratedPrograms();
+extern "C" void vu1RegisterGeneratedProgramsNone() {}
+#pragma comment(linker, "/alternatename:vu1RegisterGeneratedPrograms=vu1RegisterGeneratedProgramsNone")
+#else
+extern "C" __attribute__((weak)) void vu1RegisterGeneratedPrograms();
 #endif
-    decoded.reserved = decoded.upperUsage.reserved || decoded.lowerUsage.reserved;
-    decoded.endOrHaltBit = decoded.eBit || decoded.dBit || decoded.tBit;
+
+uint64_t vu1CodeHash(const uint8_t *code, uint32_t size)
+{
+    uint64_t hash = 0x9E3779B97F4A7C15ull ^ size;
+    for (uint32_t offset = 0; offset + 8u <= size; offset += 8u)
     {
-        // Upper NOP: special group (opcode 0x3C-0x3F), selector 0x2F or 0x30.
-        const uint32_t upperOp = decoded.upper & 0x3Fu;
-        const uint32_t selector = (decoded.upper & 0x3u) | ((decoded.upper >> 4) & 0x7Cu);
-        decoded.upperNop = upperOp >= 0x3Cu && (selector == 0x2Fu || selector == 0x30u);
+        uint64_t word = 0;
+        std::memcpy(&word, code + offset, sizeof(word));
+        hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
+        hash ^= hash >> 32;
     }
-    decoded.lowerNop = !decoded.iBit && (decoded.lower == 0x00000000u || decoded.lower == 0x8000033Cu);
-    return decoded;
+    return hash;
+}
+
+namespace
+{
+    std::vector<const VU1CompiledProgram *> &compiledPrograms()
+    {
+        static std::vector<const VU1CompiledProgram *> programs;
+        return programs;
+    }
+
+    // The program selected for each interpreter instance (there is one per VU in the runtime, a few in tests): the
+    // slot is valid for the code pointer and upload generation it was selected for.
+    struct CompiledSlot
+    {
+        const void *owner = nullptr;
+        const uint8_t *code = nullptr;
+        uint64_t generation = 0;
+        const VU1CompiledProgram *program = nullptr;
+    };
+    std::array<CompiledSlot, 8> g_compiledSlots{};
+    uint32_t g_compiledSlotCursor = 0;
+
+    // PS2X_VU1_COMPILED=0 runs everything in the interpreter; PS2X_VU1_COMPILED_LOG=1 reports the programs found and
+    // the micro memory images that have no generated program.
+    bool compiledProgramsEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char *value = std::getenv("PS2X_VU1_COMPILED");
+            return !(value != nullptr && value[0] == '0');
+        }();
+        return enabled;
+    }
+
+    bool compiledProgramsLogged()
+    {
+        static const bool logged = std::getenv("PS2X_VU1_COMPILED_LOG") != nullptr;
+        return logged;
+    }
+
+    void ensureGeneratedProgramsRegistered()
+    {
+        static const bool registered = []
+        {
+#if defined(_MSC_VER)
+            vu1RegisterGeneratedPrograms();
+#else
+            if (vu1RegisterGeneratedPrograms != nullptr)
+                vu1RegisterGeneratedPrograms();
+#endif
+            return true;
+        }();
+        (void)registered;
+    }
+
+    void attachCompiledProgram(const void *owner, const uint8_t *code, uint32_t codeSize, uint64_t generation, bool isVu1)
+    {
+        ensureGeneratedProgramsRegistered();
+        const VU1CompiledProgram *found = nullptr;
+        if (isVu1 && codeSize == VU1FmacOps::kProgramCodeSize && compiledProgramsEnabled() && !compiledPrograms().empty())
+        {
+            const uint64_t hash = vu1CodeHash(code, codeSize);
+            for (const VU1CompiledProgram *program : compiledPrograms())
+            {
+                if (program->codeHash == hash)
+                {
+                    found = program;
+                    break;
+                }
+            }
+            if (compiledProgramsLogged())
+            {
+                std::fprintf(stderr, "[vu1-compiled] micro memory image %016llx: %s\n", static_cast<unsigned long long>(hash),
+                             found != nullptr ? found->name : "no generated program (interpreter)");
+            }
+        }
+        CompiledSlot *slot = nullptr;
+        for (CompiledSlot &candidate : g_compiledSlots)
+        {
+            if (candidate.owner == owner)
+            {
+                slot = &candidate;
+                break;
+            }
+        }
+        if (slot == nullptr)
+            slot = &g_compiledSlots[g_compiledSlotCursor++ % g_compiledSlots.size()];
+        *slot = CompiledSlot{owner, code, generation, found};
+    }
+
+    const VU1CompiledProgram *findCompiledProgram(const void *owner, const uint8_t *code, uint64_t generation)
+    {
+        for (const CompiledSlot &slot : g_compiledSlots)
+        {
+            if (slot.owner == owner)
+                return slot.code == code && slot.generation == generation ? slot.program : nullptr;
+        }
+        return nullptr;
+    }
+}
+
+void vu1RegisterCompiledProgram(const VU1CompiledProgram *program)
+{
+    compiledPrograms().push_back(program);
 }
 
 void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
@@ -1866,6 +1089,7 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     m_cachedCodeSize = codeSize;
     m_cachedCodeGeneration = generation;
     m_decodedCodeCacheValid = true;
+    attachCompiledProgram(this, vuCode, codeSize, generation, m_unit == Unit::VU1);
 }
 
 const VU1Interpreter::DecodedInstructionPair &VU1Interpreter::getDecodedInstructionPairForPc(
@@ -1971,242 +1195,11 @@ bool VU1Interpreter::runPairs(const uint8_t *vuCode, uint32_t codeSize, uint8_t 
             (useDecodeCache && (fetchPc & 7u) == 0u && fetchPc + 8u <= cachedCodeLimit)
                 ? m_decodedCodeCache[fetchPc >> 3]
                 : getDecodedInstructionPairForPc(vuCode, codeSize, memory, fetchPc);
-        if (decoded.reserved)
-        {
-            reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
-            break;
-        }
-
-        // Most pairs read registers whose writes already landed, which two mask tests prove; only the
-        // others pay for the exact readiness computation.
-        if (decoded.needsSpecialReadyCheck || registersBlock(decoded))
-        {
-            uint64_t readyCycle = calculatePairReadyCycle(decoded);
-            while (readyCycle > m_cycle)
-            {
-                if (readyCycle >= endCycle)
-                {
-                    // The pair cannot issue before this loop ends: either the budget runs out first or, ahead of
-                    // the pipelined-write window, the window begins first (its loop then issues the pair).
-                    if constexpr (kPipelined)
-                        advanceTo(endCycle);
-                    return false;
-                }
-                advanceTo(readyCycle);
-                readyCycle = calculatePairReadyCycle(decoded);
-            }
-        }
-
-        const uint8_t writtenVi = decoded.viWriteReg;
-        int32_t oldVi = 0;
-        if (writtenVi != 0u)
-            oldVi = m_state.vi[writtenVi];
-
-        // MAC/status/clip events that became visible are applied lazily; an instruction that reads those
-        // flags needs them up to date.
-        if (decoded.readsFlags)
-            syncFlags(m_cycle);
-
-        // Outside the pipelined-write window the VF and ACC results are stored by the instructions
-        // themselves and the register boards record when each of them becomes visible to a reader (see
-        // m_registerWriteHorizon). Inside it the old values are kept here so the results can be queued.
-        bool hasUpperWrite = false;
-        bool hasDistinctLowerWrite = false;
-        bool hasAccWrite = false;
-        VfAccess upperWrite{};
-        VfAccess lowerWrite{};
-        float oldUpperVf[4];
-        float oldLowerVf[4];
-        float oldAcc[4];
-        if constexpr (kPipelined)
-        {
-            const bool pipelinedWrites = m_cycle >= pipelinedWindowStart;
-            upperWrite = decoded.upperUsage.vfWrite;
-            lowerWrite = decoded.lowerUsage.vfWrite;
-            hasUpperWrite = pipelinedWrites && upperWrite.reg != 0u;
-            hasDistinctLowerWrite =
-                pipelinedWrites && lowerWrite.reg != 0u && decoded.suppressedLowerVf != lowerWrite.reg &&
-                (upperWrite.reg == 0u || lowerWrite.reg != upperWrite.reg);
-            hasAccWrite = pipelinedWrites && decoded.upperUsage.accWrite != 0u;
-            if (hasUpperWrite)
-                std::memcpy(oldUpperVf, m_state.vf[upperWrite.reg], sizeof(oldUpperVf));
-            if (hasDistinctLowerWrite)
-                std::memcpy(oldLowerVf, m_state.vf[lowerWrite.reg], sizeof(oldLowerVf));
-            if (hasAccWrite)
-                std::memcpy(oldAcc, m_state.acc, sizeof(oldAcc));
-        }
-
-        // Both halves read the register file as it was before the pair: a lower instruction that reads (or
-        // writes) the VF register the upper half writes sees the old contents (the shadow register).
-        const bool iBit = decoded.iBit;
-        const uint8_t shadowReg = (iBit || decoded.lowerNop) ? 0u : decoded.upperVfShadowReg;
-        float oldVf[4];
-        if (shadowReg != 0u)
-            std::memcpy(oldVf, m_state.vf[shadowReg], sizeof(oldVf));
-        if (!decoded.upperNop)
-        {
-            // Plain FMACs go through the decoded fast executor, everything else through the general one. The FMAC
-            // executor is expanded right here: as a function of its own it would save and restore the
-            // non-volatile XMM registers (xmm6-xmm15 in the Windows x64 convention) on every pair.
-#if defined(PS2X_VU1_FAST_FMAC)
-            if (decoded.fmacValid)
-                VU1FmacOps::execute(*this, decoded);
-            else
-#endif
-                execUpper(decoded.upper);
-        }
-        if (iBit)
-        {
-            float immediate = 0.0f;
-            std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
-            m_state.i = normalizeOperand(immediate);
-        }
-        else
-        {
-            float upperVf[4];
-            if (shadowReg != 0u)
-            {
-                std::memcpy(upperVf, m_state.vf[shadowReg], sizeof(upperVf));
-                std::memcpy(m_state.vf[shadowReg], oldVf, sizeof(oldVf));
-            }
-            if (!decoded.lowerNop && !execLowerHot(decoded.lower, vuData, dataSize))
-                execLower(decoded.lower, vuData, dataSize, gs, memory, decoded.upper);
-            if (shadowReg != 0u)
-                std::memcpy(m_state.vf[shadowReg], upperVf, sizeof(upperVf));
-        }
-
-        m_viBranchBackupValid = false;
-
-        if constexpr (kPipelined)
-        {
-            if (hasUpperWrite)
-            {
-                float newUpperVf[4];
-                std::memcpy(newUpperVf, m_state.vf[upperWrite.reg], sizeof(newUpperVf));
-                std::memcpy(m_state.vf[upperWrite.reg], oldUpperVf, sizeof(oldUpperVf));
-                const uint32_t latency =
-                    decoded.upperUsage.vfLatency != 0u
-                        ? decoded.upperUsage.vfLatency
-                        : decoded.upperUsage.latency;
-                queueVfWrite(upperWrite.reg, upperWrite.lanes, newUpperVf, latency);
-            }
-            if (hasDistinctLowerWrite)
-            {
-                float newLowerVf[4];
-                std::memcpy(newLowerVf, m_state.vf[lowerWrite.reg], sizeof(newLowerVf));
-                std::memcpy(m_state.vf[lowerWrite.reg], oldLowerVf, sizeof(oldLowerVf));
-                const uint32_t latency = decoded.lowerUsage.vfLatency != 0u
-                                             ? decoded.lowerUsage.vfLatency
-                                             : decoded.lowerUsage.latency;
-                queueVfWrite(lowerWrite.reg, lowerWrite.lanes, newLowerVf, latency);
-            }
-            if (hasAccWrite)
-            {
-                float newAcc[4];
-                std::memcpy(newAcc, m_state.acc, sizeof(newAcc));
-                std::memcpy(m_state.acc, oldAcc, sizeof(oldAcc));
-                // ACC is forwarded to the next upper instruction. Its arithmetic
-                // flags still use the normal four-cycle FMAC timeline.
-                queueAccWrite(decoded.upperUsage.accWrite, newAcc,
-                              kAccForwardLatency);
-            }
-        }
-        if (writtenVi != 0u)
-        {
-            if (decoded.viWriteLatency == 1u)
-            {
-                // Visible from the next cycle on, which is before anything can read it: stored at issue.
-                // VI registers are 16 bits wide (the write pipeline truncates and sign-extends them). A
-                // longer write to the same register still in flight (an ILW) is superseded.
-                m_state.vi[writtenVi] = static_cast<int16_t>(m_state.vi[writtenVi]);
-                if (m_viWriteValidMask != 0u)
-                    m_viLatestWrite[writtenVi] = ++m_nextWriteSequence;
-            }
-            else
-            {
-                const int32_t newVi = m_state.vi[writtenVi];
-                m_state.vi[writtenVi] = oldVi;
-                queueViWrite(writtenVi, newVi, decoded.viWriteLatency);
-            }
-        }
-
-        if (decoded.writesVf)
-            noteRegisterWriteVisibleAt(m_cycle + kFmacLatency);
-        if (decoded.viClearMask != 0u)
-        {
-            // A one-cycle VI write supersedes an older load still in flight to the same register.
-            const uint64_t keep = ~static_cast<uint64_t>(decoded.viClearMask);
-            m_writeSlots[0][2] &= keep;
-            m_writeSlots[1][2] &= keep;
-            m_writeSlots[2][2] &= keep;
-            m_writeSlots[3][2] &= keep;
-        }
-        if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
-            recordViWriteForBranch(writtenVi, oldVi);
-
-#ifdef PS2X_VU1_HAS_SSE2
-        _mm_storeu_ps(m_state.vf[0], _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f));
-#else
-        m_state.vf[0][0] = 0.0f;
-        m_state.vf[0][1] = 0.0f;
-        m_state.vf[0][2] = 0.0f;
-        m_state.vf[0][3] = 1.0f;
-#endif
-        m_state.vi[0] = 0;
-
-        uint32_t nextPc = m_state.pc + 8u;
-        if (nextPc >= codeSize)
-            nextPc = 0u;
-        m_state.pc = nextPc;
-
-        if (m_state.branchPending)
-        {
-            if (m_state.branchDelay == 0u)
-            {
-                m_state.pc = m_state.branchTarget & microAddressMask();
-                m_state.branchPending = false;
-            }
-            else
-            {
-                --m_state.branchDelay;
-            }
-        }
-
-        bool programEnded = false;
-        if (decoded.endOrHaltBit || m_state.ebit || m_state.haltAfterDelaySlot)
-        {
-            const bool dHalt = decoded.dBit && m_state.dBitEnabled;
-            const bool tHalt = decoded.tBit && m_state.tBitEnabled;
-            const bool haltBit = dHalt || tHalt;
-            const bool haltBranch = haltBit && decoded.lowerUsage.pipeline == PipelineBranch;
-
-            if (m_state.haltAfterDelaySlot)
-            {
-                m_state.stoppedByD = m_pendingHaltD;
-                m_state.stoppedByT = m_pendingHaltT;
-                programEnded = true;
-            }
-            else if (m_state.ebit)
-                programEnded = true;
-            else if (haltBit && !haltBranch)
-            {
-                m_state.stoppedByD = dHalt;
-                m_state.stoppedByT = tHalt;
-                programEnded = true;
-            }
-            else if (decoded.eBit)
-                m_state.ebit = true;
-            else if (haltBranch)
-            {
-                m_state.haltAfterDelaySlot = true;
-                m_pendingHaltD = dHalt;
-                m_pendingHaltT = tHalt;
-            }
-        }
-
-        advancePairCycle(decoded.writeLanes);
-        if (programEnded)
-            return true;
+        const VU1FmacOps::PairStatus status = VU1FmacOps::issue<kPipelined, false>(
+            *this, decoded, vuData, dataSize, codeSize, gs, memory, endCycle, pipelinedWindowStart);
+        if (status == VU1FmacOps::PairStatus::Issued)
+            continue;
+        return status == VU1FmacOps::PairStatus::ProgramEnded;
     }
     return false;
 }
@@ -2251,11 +1244,28 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     }
     const uint32_t cachedCodeLimit = std::min<uint32_t>(codeSize, kMaxDecodedPairs * 8u);
 
+    // A program translated ahead of time takes the place of the interpreter in the first phase (see ps2_vu1_ops.h).
+    const VU1CompiledProgram *compiled = nullptr;
+#if defined(PS2X_VU1_FAST_FMAC)
+    if (useDecodeCache && codeSize == VU1FmacOps::kProgramCodeSize && dataSize == VU1FmacOps::kProgramDataSize)
+        compiled = findCompiledProgram(this, vuCode, m_cachedCodeGeneration);
+#endif
+
     // Before the pipelined-write window the results are stored at issue; inside it they are held back.
     if (m_cycle < pipelinedWindowStart)
     {
-        programEnded = runPairs<false>(vuCode, codeSize, vuData, dataSize, gs, memory, useDecodeCache,
-                                       cachedCodeLimit, pipelinedWindowStart, pipelinedWindowStart);
+#if defined(PS2X_VU1_FAST_FMAC)
+        if (compiled != nullptr)
+        {
+            programEnded = VU1FmacOps::runCompiled(*this, *compiled, vuCode, codeSize, vuData, dataSize, gs, memory,
+                                                   pipelinedWindowStart, pipelinedWindowStart);
+        }
+        else
+#endif
+        {
+            programEnded = runPairs<false>(vuCode, codeSize, vuData, dataSize, gs, memory, useDecodeCache,
+                                           cachedCodeLimit, pipelinedWindowStart, pipelinedWindowStart);
+        }
     }
     if (!programEnded && !m_stopRequested && m_cycle < budgetEnd)
     {

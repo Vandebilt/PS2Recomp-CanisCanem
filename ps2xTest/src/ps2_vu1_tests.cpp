@@ -4,6 +4,9 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+// The pair-issue templates and the registry of translated microprograms are private to the runtime library; the
+// translated-program test below writes a program the way tools/vu1gen.py does.
+#include "../../ps2xRuntime/src/lib/vu/ps2_vu1_ops.h"
 
 #include <algorithm>
 #include <chrono>
@@ -59,7 +62,7 @@ namespace
         return tag;
     }
 
-    uint32_t makeVuLowerSpecial(uint8_t specialOp, uint8_t is, uint8_t it = 0u, uint8_t id = 0u, uint8_t dest = 0u)
+    constexpr uint32_t makeVuLowerSpecial(uint8_t specialOp, uint8_t is, uint8_t it = 0u, uint8_t id = 0u, uint8_t dest = 0u)
     {
         return (0x40u << 25) |
                (static_cast<uint32_t>(dest & 0xFu) << 21) |
@@ -81,7 +84,7 @@ namespace
                static_cast<uint32_t>(funct & 0x3Fu);
     }
 
-    uint32_t makeVuUpper(uint8_t op, uint8_t dest, uint8_t ft, uint8_t fs, uint8_t fd)
+    constexpr uint32_t makeVuUpper(uint8_t op, uint8_t dest, uint8_t ft, uint8_t fs, uint8_t fd)
     {
         return (static_cast<uint32_t>(dest & 0xFu) << 21) |
                (static_cast<uint32_t>(ft & 0x1Fu) << 16) |
@@ -90,7 +93,7 @@ namespace
                static_cast<uint32_t>(op & 0x3Fu);
     }
 
-    uint32_t makeVuUpperSpecial(uint8_t specialOp, uint8_t dest, uint8_t ft, uint8_t fs)
+    constexpr uint32_t makeVuUpperSpecial(uint8_t specialOp, uint8_t dest, uint8_t ft, uint8_t fs)
     {
         return (static_cast<uint32_t>(dest & 0xFu) << 21) |
                (static_cast<uint32_t>(ft & 0x1Fu) << 16) |
@@ -100,7 +103,7 @@ namespace
                0x3Cu;
     }
 
-    uint32_t makeVuFlagImmediate(uint8_t opcode, uint8_t targetVi, uint16_t immediate)
+    constexpr uint32_t makeVuFlagImmediate(uint8_t opcode, uint8_t targetVi, uint16_t immediate)
     {
         return (static_cast<uint32_t>(opcode & 0x7Fu) << 25) |
                (static_cast<uint32_t>((immediate >> 11) & 0x1u) << 21) |
@@ -108,14 +111,14 @@ namespace
                static_cast<uint32_t>(immediate & 0x7FFu);
     }
 
-    uint32_t makeVuFlagRegister(uint8_t opcode, uint8_t targetVi, uint8_t sourceVi)
+    constexpr uint32_t makeVuFlagRegister(uint8_t opcode, uint8_t targetVi, uint8_t sourceVi)
     {
         return (static_cast<uint32_t>(opcode & 0x7Fu) << 25) |
                (static_cast<uint32_t>(targetVi & 0xFu) << 16) |
                (static_cast<uint32_t>(sourceVi & 0xFu) << 11);
     }
 
-    uint32_t makeVuLq(uint8_t dest, uint8_t targetVf, uint8_t baseVi, int16_t imm)
+    constexpr uint32_t makeVuLq(uint8_t dest, uint8_t targetVf, uint8_t baseVi, int16_t imm)
     {
         return (static_cast<uint32_t>(dest & 0xFu) << 21) |
                (static_cast<uint32_t>(targetVf & 0x1Fu) << 16) |
@@ -123,7 +126,7 @@ namespace
                (static_cast<uint32_t>(imm) & 0x7FFu);
     }
 
-    uint32_t makeVuSq(uint8_t dest, uint8_t sourceVf, uint8_t baseVi, int16_t imm)
+    constexpr uint32_t makeVuSq(uint8_t dest, uint8_t sourceVf, uint8_t baseVi, int16_t imm)
     {
         return (0x01u << 25) |
                (static_cast<uint32_t>(dest & 0xFu) << 21) |
@@ -132,7 +135,7 @@ namespace
                (static_cast<uint32_t>(imm) & 0x7FFu);
     }
 
-    uint32_t makeVuIaddiu(uint8_t it, uint8_t is, int16_t imm)
+    constexpr uint32_t makeVuIaddiu(uint8_t it, uint8_t is, int16_t imm)
     {
         return (0x08u << 25) |
                (static_cast<uint32_t>(it & 0xFu) << 16) |
@@ -140,7 +143,7 @@ namespace
                (static_cast<uint32_t>(imm) & 0x7FFu);
     }
 
-    uint32_t makeVuBranch(int16_t imm)
+    constexpr uint32_t makeVuBranch(int16_t imm)
     {
         return (0x20u << 25) | (static_cast<uint32_t>(imm) & 0x7FFu);
     }
@@ -151,7 +154,7 @@ namespace
                (static_cast<uint32_t>(is & 0xFu) << 11);
     }
 
-    uint32_t makeVuIbne(uint8_t is, uint8_t it, int16_t imm)
+    constexpr uint32_t makeVuIbne(uint8_t is, uint8_t it, int16_t imm)
     {
         return (0x29u << 25) |
                (static_cast<uint32_t>(it & 0xFu) << 16) |
@@ -159,7 +162,7 @@ namespace
                (static_cast<uint32_t>(imm) & 0x7FFu);
     }
 
-    uint32_t makeVuIlw(uint8_t dest, uint8_t targetVi, uint8_t baseVi, int16_t imm)
+    constexpr uint32_t makeVuIlw(uint8_t dest, uint8_t targetVi, uint8_t baseVi, int16_t imm)
     {
         return (0x04u << 25) |
                (static_cast<uint32_t>(dest & 0xFu) << 21) |
@@ -168,7 +171,7 @@ namespace
                (static_cast<uint32_t>(imm) & 0x7FFu);
     }
 
-    uint32_t makeVuDiv(uint8_t fs, uint8_t ft, uint8_t fsf, uint8_t ftf)
+    constexpr uint32_t makeVuDiv(uint8_t fs, uint8_t ft, uint8_t fsf, uint8_t ftf)
     {
         return makeVuLowerSpecial(0x38u, fs, ft, 0u, static_cast<uint8_t>(((ftf & 0x3u) << 2) | (fsf & 0x3u)));
     }
@@ -184,7 +187,7 @@ namespace
         std::memcpy(code + pc + sizeof(lower), &upper, sizeof(upper));
     }
 
-    uint64_t packVuInstructionPair(uint32_t lower, uint32_t upper)
+    constexpr uint64_t packVuInstructionPair(uint32_t lower, uint32_t upper)
     {
         return static_cast<uint64_t>(lower) | (static_cast<uint64_t>(upper) << 32);
     }
@@ -520,10 +523,355 @@ namespace
     }
 }
 
+#if defined(PS2X_VU1_FAST_FMAC)
+namespace
+{
+    // A translated microprogram written by hand the way tools/vu1gen.py writes them: one function per block leader,
+    // every pair a call to VU1FmacOps::pair with its words as constants. The program counts to three in a loop (the FMAC
+    // results feed stores and the next FMAC, so the pair hazards stall) and then ends with the E bit.
+    using SynthOps = VU1FmacOps;
+    using SynthStatus = VU1FmacOps::PairStatus;
+    using SynthCtx = VU1FmacOps::BlockCtx;
+
+    constexpr uint32_t kSynthLowerNop = 0x8000033Cu;
+    constexpr uint32_t kSynthLoadVf1 = makeVuLq(0xFu, 1u, 0u, 0);                          // LQ vf1, 0(vi0)
+    constexpr uint32_t kSynthLoadVf2 = makeVuLq(0xFu, 2u, 0u, 1);                          // LQ vf2, 1(vi0)
+    constexpr uint32_t kSynthSetLimit = makeVuIaddiu(2u, 0u, 3);                           // vi2 = 3
+    constexpr uint32_t kSynthClearCounter = makeVuIaddiu(1u, 0u, 0);                       // vi1 = 0
+    constexpr uint32_t kSynthBump = makeVuIaddiu(1u, 1u, 1);                               // vi1 += 1
+    constexpr uint32_t kSynthAdd = makeVuUpper(0x28u, 0xFu, 2u, 1u, 3u);                   // ADD vf3, vf1, vf2
+    constexpr uint32_t kSynthStoreSum = makeVuSq(0xFu, 3u, 1u, 4);                         // SQ vf3, 4(vi1)
+    constexpr uint32_t kSynthMul = makeVuUpper(0x2Au, 0xFu, 1u, 3u, 4u);                   // MUL vf4, vf3, vf1
+    constexpr uint32_t kSynthLoop = makeVuIbne(1u, 2u, -3);                                // IBNE vi1, vi2 -> 0x20
+    constexpr uint32_t kSynthStoreProduct = makeVuSq(0xFu, 4u, 1u, 8);                     // SQ vf4, 8(vi1)
+    constexpr uint32_t kSynthFinish = makeVuUpper(0x28u, 0xFu, 3u, 4u, 5u) | (1u << 30);   // ADD vf5, vf4, vf3 + E bit
+    constexpr uint32_t kSynthStoreFinal = makeVuSq(0xFu, 5u, 0u, 12);                      // SQ vf5, 12(vi0)
+
+    int g_synthBlockCalls = 0;
+
+#define VU1_TEST_PAIR(pc, lower, upper)                                                                            \
+    if (const SynthStatus status = SynthOps::pair<pc, upper, lower>(vu, c); status != SynthStatus::Issued)      \
+        return status;
+
+    SynthStatus synthBlock0000(VU1Interpreter &vu, const SynthCtx &c)
+    {
+        ++g_synthBlockCalls;
+        VU1_TEST_PAIR(0x0000u, kSynthLoadVf1, kVuUpperNop)
+        VU1_TEST_PAIR(0x0008u, kSynthLoadVf2, kVuUpperNop)
+        VU1_TEST_PAIR(0x0010u, kSynthSetLimit, kVuUpperNop)
+        VU1_TEST_PAIR(0x0018u, kSynthClearCounter, kVuUpperNop)
+        return SynthStatus::Boundary;
+    }
+
+    SynthStatus synthBlock0020(VU1Interpreter &vu, const SynthCtx &c)
+    {
+        ++g_synthBlockCalls;
+        VU1_TEST_PAIR(0x0020u, kSynthBump, kSynthAdd)
+        VU1_TEST_PAIR(0x0028u, kSynthStoreSum, kSynthMul)
+        VU1_TEST_PAIR(0x0030u, kSynthLoop, kVuUpperNop)
+        VU1_TEST_PAIR(0x0038u, kSynthStoreProduct, kVuUpperNop)
+        return SynthStatus::Boundary;
+    }
+
+    SynthStatus synthBlock0040(VU1Interpreter &vu, const SynthCtx &c)
+    {
+        ++g_synthBlockCalls;
+        VU1_TEST_PAIR(0x0040u, kSynthLowerNop, kSynthFinish)
+        VU1_TEST_PAIR(0x0048u, kSynthStoreFinal, kVuUpperNop)
+        return SynthStatus::Boundary;
+    }
+#undef VU1_TEST_PAIR
+
+    void writeSynthProgram(uint8_t *code)
+    {
+        writeVuInstructionPair(code, 0x00u, kSynthLoadVf1, kVuUpperNop);
+        writeVuInstructionPair(code, 0x08u, kSynthLoadVf2, kVuUpperNop);
+        writeVuInstructionPair(code, 0x10u, kSynthSetLimit, kVuUpperNop);
+        writeVuInstructionPair(code, 0x18u, kSynthClearCounter, kVuUpperNop);
+        writeVuInstructionPair(code, 0x20u, kSynthBump, kSynthAdd);
+        writeVuInstructionPair(code, 0x28u, kSynthStoreSum, kSynthMul);
+        writeVuInstructionPair(code, 0x30u, kSynthLoop, kVuUpperNop);
+        writeVuInstructionPair(code, 0x38u, kSynthStoreProduct, kVuUpperNop);
+        writeVuInstructionPair(code, 0x40u, kSynthLowerNop, kSynthFinish);
+        writeVuInstructionPair(code, 0x48u, kSynthStoreFinal, kVuUpperNop);
+    }
+
+    // The registry is global and lives as long as the process, so the program is registered once, for the image
+    // writeSynthProgram makes.
+    void registerSynthProgram(const uint8_t *image)
+    {
+        static VU1CompiledProgram program{};
+        static bool registered = false;
+        if (registered)
+            return;
+        registered = true;
+        program.codeHash = vu1CodeHash(image, PS2_VU1_CODE_SIZE);
+        program.name = "unit test program";
+        program.blocks[0x00u >> 3] = synthBlock0000;
+        program.blocks[0x20u >> 3] = synthBlock0020;
+        program.blocks[0x40u >> 3] = synthBlock0040;
+        vu1RegisterCompiledProgram(&program);
+    }
+
+    struct SynthResult
+    {
+        VU1State state{};
+        std::vector<uint8_t> data;
+        int blockCalls = 0; // translated blocks entered by this run
+    };
+
+    // Runs the program from `startPc` with a budget of `maxCycles`. With `translated` false the micro memory carries one
+    // more (never executed) word, which gives it another hash, so the interpreter runs it.
+    SynthResult runSynthProgram(bool translated, uint32_t startPc, uint64_t maxCycles)
+    {
+        SynthResult result;
+        Vu1Fixture fx;
+        if (!fx.initialize())
+            return result;
+        writeSynthProgram(fx.code);
+        registerSynthProgram(fx.code);
+        if (!translated)
+            std::memset(fx.code + PS2_VU1_CODE_SIZE - 8u, 0xA5, 8u);
+        const float first[4] = {1.5f, 2.5f, -3.25f, 4.0f};
+        const float second[4] = {0.5f, -1.0f, 8.0f, 0.125f};
+        std::memcpy(fx.data, first, sizeof(first));
+        std::memcpy(fx.data + 16u, second, sizeof(second));
+
+        VU1Interpreter vu1;
+        const int callsBefore = g_synthBlockCalls;
+        vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, startPc, 0u, 0u, maxCycles);
+        result.state = vu1.state();
+        result.data.assign(fx.data, fx.data + PS2_VU1_DATA_SIZE);
+        result.blockCalls = g_synthBlockCalls - callsBefore;
+        return result;
+    }
+
+    bool vu1ArchStateEqual(const VU1State &a, const VU1State &b)
+    {
+        return std::memcmp(a.vf, b.vf, sizeof(a.vf)) == 0 && std::memcmp(a.vi, b.vi, sizeof(a.vi)) == 0 &&
+               std::memcmp(a.acc, b.acc, sizeof(a.acc)) == 0 && std::memcmp(&a.q, &b.q, sizeof(a.q)) == 0 &&
+               std::memcmp(&a.p, &b.p, sizeof(a.p)) == 0 && std::memcmp(&a.i, &b.i, sizeof(a.i)) == 0 &&
+               a.r == b.r && a.pc == b.pc && a.mac == b.mac && a.clip == b.clip && a.status == b.status &&
+               a.cycles == b.cycles && a.ebit == b.ebit && a.branchPending == b.branchPending &&
+               a.branchTarget == b.branchTarget;
+    }
+    // A second program for the fixed-schedule path (VU1FmacOps::fastBlock): register stalls, flag reads (of events of
+    // the same block and of the previous one), a divide read before and after it lands, a loop whose branch reads the
+    // old value of its counter, a block entered with a divide in flight and one the entry guard has to refuse.
+    int g_fastBlockMask = 0;
+
+    template <int Id, uint32_t Pc, uint64_t... Words>
+    struct FastSynthBlock
+    {
+        static SynthStatus run(VU1Interpreter &vu, const SynthCtx &c)
+        {
+            ++g_synthBlockCalls;
+            if (SynthOps::fastBlock<Pc, Words...>(vu, c))
+            {
+                g_fastBlockMask |= 1 << Id;
+                return SynthStatus::Boundary;
+            }
+            return chain(vu, c, std::make_index_sequence<sizeof...(Words)>{});
+        }
+
+        template <size_t... I>
+        static SynthStatus chain(VU1Interpreter &vu, const SynthCtx &c, std::index_sequence<I...>)
+        {
+            SynthStatus status = SynthStatus::Issued;
+            static_cast<void>(((status = SynthOps::pair<Pc + 8u * I, static_cast<uint32_t>(Words >> 32),
+                                                        static_cast<uint32_t>(Words)>(vu, c),
+                                status == SynthStatus::Issued) &&
+                               ...));
+            return status == SynthStatus::Issued ? SynthStatus::Boundary : status;
+        }
+
+        static void add(uint8_t *code, VU1CompiledProgram *program)
+        {
+            const uint64_t words[] = {Words...};
+            std::memcpy(code + Pc, words, sizeof(words));
+            if (program != nullptr)
+                program->blocks[Pc >> 3] = run;
+        }
+    };
+
+    constexpr uint64_t vuPair(uint32_t lower, uint32_t upper)
+    {
+        return packVuInstructionPair(lower, upper);
+    }
+    constexpr uint64_t vuLow(uint32_t lower) { return vuPair(lower, kVuUpperNop); }
+    constexpr uint64_t vuUp(uint32_t upper) { return vuPair(kSynthLowerNop, upper); }
+    constexpr uint64_t kPairNop = vuPair(kSynthLowerNop, kVuUpperNop);
+
+    constexpr uint32_t kFmand4 = makeVuFlagRegister(0x1Au, 4u, 13u);
+    constexpr uint32_t kFsand5 = makeVuFlagImmediate(0x16u, 5u, 0xFFFu);
+    constexpr uint32_t kFcand = (0x12u << 25) | 0x3FFFFu;
+    constexpr uint32_t kFcget7 = makeVuFlagRegister(0x1Cu, 7u, 0u);
+    constexpr uint32_t kWaitq = makeVuLowerSpecial(0x3Bu, 0u);
+
+    using FastA = FastSynthBlock<0, 0x000u,
+        vuLow(makeVuLq(0xFu, 1u, 0u, 0)), vuLow(makeVuLq(0xFu, 2u, 0u, 1)), vuLow(makeVuIaddiu(2u, 0u, 3)),
+        vuLow(makeVuIaddiu(13u, 0u, 0x7FF)), vuLow(makeVuIaddiu(6u, 0u, 0)), kPairNop>;
+    using FastB = FastSynthBlock<1, 0x030u,
+        vuPair(makeVuIaddiu(6u, 6u, 1), makeVuUpper(0x28u, 0xFu, 2u, 1u, 3u)),       // ADD vf3, vf1, vf2
+        vuPair(makeVuSq(0xFu, 3u, 6u, 4), makeVuUpper(0x2Au, 0xFu, 1u, 3u, 4u)),     // MUL vf4, vf3, vf1
+        vuPair(makeVuIlw(0x8u, 3u, 0u, 2), makeVuUpperSpecial(0x1Fu, 0xEu, 2u, 4u)), // CLIPw vf4, vf2
+        vuPair(makeVuDiv(1u, 2u, 0u, 1u), makeVuUpperSpecial(0x2Au, 0xFu, 2u, 1u)),  // MULA acc, vf1, vf2
+        vuPair(kFmand4, makeVuUpper(0x29u, 0xFu, 2u, 3u, 5u)),                       // MADD vf5, vf3, vf2
+        vuPair(kFsand5, makeVuUpper(0x2Cu, 0xAu, 2u, 2u, 6u)),                       // SUB.xz vf6, vf2, vf2
+        vuPair(kFcand, makeVuUpper(0x1Cu, 0xFu, 0u, 1u, 7u)),                        // MULq vf7, vf1
+        vuPair(makeVuSq(0xFu, 7u, 3u, 8), makeVuUpper(0x2Cu, 0xFu, 3u, 1u, 8u)),     // SUB vf8, vf1, vf3
+        vuPair(kWaitq, makeVuUpper(0x2Bu, 0xFu, 2u, 1u, 9u)),                        // MAX vf9, vf1, vf2
+        vuPair(kFcget7, makeVuUpper(0x1Cu, 0xFu, 0u, 2u, 10u)),                      // MULq vf10, vf2
+        vuPair(makeVuSq(0xFu, 10u, 3u, 12), makeVuUpperSpecial(0x15u, 0xFu, 11u, 1u)), // FTOI4 vf11, vf1
+        vuPair(makeVuFlagRegister(0x1Au, 8u, 13u), makeVuUpper(0x2Eu, 0xEu, 2u, 1u, 12u)), // OPMSUB vf12, vf1, vf2
+        vuLow(makeVuIaddiu(9u, 9u, 1)),
+        vuLow(makeVuIbne(9u, 2u, -14)),
+        vuPair(makeVuSq(0xFu, 5u, 3u, 16), makeVuUpper(0x28u, 0xFu, 5u, 6u, 13u))>;  // ADD vf13, vf6, vf5
+    using FastC = FastSynthBlock<2, 0x0A8u,
+        vuLow(makeVuFlagRegister(0x1Au, 10u, 13u)), vuLow(makeVuFlagImmediate(0x16u, 11u, 0xFFFu)),
+        vuLow(makeVuFlagRegister(0x1Cu, 12u, 0u)), vuUp(makeVuUpper(0x28u, 0xFu, 8u, 13u, 14u)),
+        vuLow(makeVuBranch(1)),
+        vuPair(makeVuDiv(2u, 1u, 2u, 1u), makeVuUpper(0x28u, 0xFu, 1u, 14u, 15u))>;
+    using FastD = FastSynthBlock<3, 0x0D8u,
+        vuUp(makeVuUpper(0x1Cu, 0xFu, 0u, 1u, 17u)), vuUp(makeVuUpper(0x28u, 0xFu, 2u, 2u, 18u)),
+        kPairNop, kPairNop, kPairNop, kPairNop, kPairNop,
+        vuUp(makeVuUpper(0x1Cu, 0xFu, 0u, 1u, 19u)),
+        vuLow(makeVuBranch(1)),
+        vuPair(makeVuSq(0xFu, 19u, 0u, 24), makeVuUpper(0x28u, 0xFu, 1u, 19u, 20u))>;
+    using FastE = FastSynthBlock<4, 0x128u,
+        vuUp(makeVuUpper(0x28u, 0xFu, 1u, 20u, 21u)), vuLow(makeVuBranch(1)),
+        vuLow(makeVuSq(0xFu, 21u, 0u, 28))>;
+    using FastF = FastSynthBlock<5, 0x140u, vuUp(kVuUpperNop | (1u << 30)), kPairNop>;
+
+    struct FastResult
+    {
+        VU1State state{};
+        std::vector<uint8_t> data;
+        int fastMask = 0;
+    };
+
+    FastResult runFastProgram(bool translated, const float first[4], const float second[4], uint32_t startPc,
+                              uint64_t maxCycles)
+    {
+        static VU1CompiledProgram program{};
+        static bool registered = false;
+        FastResult result;
+        Vu1Fixture fx;
+        if (!fx.initialize())
+            return result;
+        VU1CompiledProgram *target = registered ? nullptr : &program;
+        FastA::add(fx.code, target);
+        FastB::add(fx.code, target);
+        FastC::add(fx.code, target);
+        FastD::add(fx.code, target);
+        FastE::add(fx.code, target);
+        FastF::add(fx.code, target);
+        if (!registered)
+        {
+            registered = true;
+            program.codeHash = vu1CodeHash(fx.code, PS2_VU1_CODE_SIZE);
+            program.name = "unit test program (fixed schedule)";
+            vu1RegisterCompiledProgram(&program);
+        }
+        if (!translated)
+            std::memset(fx.code + PS2_VU1_CODE_SIZE - 8u, 0xA5, 8u);
+        std::memcpy(fx.data, first, 16u);
+        std::memcpy(fx.data + 16u, second, 16u);
+        const int32_t base = 3;
+        std::memcpy(fx.data + 32u, &base, sizeof(base));
+
+        VU1Interpreter vu1;
+        g_fastBlockMask = 0;
+        vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, startPc, 0u, 0u, maxCycles);
+        result.state = vu1.state();
+        result.data.assign(fx.data, fx.data + PS2_VU1_DATA_SIZE);
+        result.fastMask = g_fastBlockMask;
+        return result;
+    }
+
+}
+#endif
+
 void register_ps2_vu1_tests()
 {
     MiniTest::Case("PS2VU1", [](TestCase &tc)
     {
+#if defined(PS2X_VU1_FAST_FMAC)
+        tc.Run("a translated microprogram behaves exactly like the interpreter", [](TestCase &t)
+        {
+            struct Scenario
+            {
+                const char *name;
+                uint32_t startPc;
+                uint64_t maxCycles;
+            };
+            // Budgets above the 16-cycle pipelined-write window start with translated blocks; the ones below end
+            // inside the loop, in the middle of a block, or right after the first pair of one.
+            const Scenario scenarios[] = {
+                {"runs to the E bit", 0x00u, 10000u},
+                {"enters in the middle of a block", 0x10u, 10000u},
+                {"budget ends inside the loop", 0x00u, 40u},
+                {"budget ends inside the first loop pass", 0x00u, 22u},
+                {"budget ends after the first pair", 0x00u, 17u},
+            };
+            // PS2X_VU1_COMPILED=0 turns translated programs off for A/B timing; the results must still agree.
+            const char *compiledSwitch = std::getenv("PS2X_VU1_COMPILED");
+            const bool translatedEnabled = !(compiledSwitch != nullptr && compiledSwitch[0] == '0');
+            for (const Scenario &scenario : scenarios)
+            {
+                const SynthResult translated = runSynthProgram(true, scenario.startPc, scenario.maxCycles);
+                const SynthResult interpreted = runSynthProgram(false, scenario.startPc, scenario.maxCycles);
+                if (translatedEnabled)
+                    t.IsTrue(translated.blockCalls > 0, std::string(scenario.name) + ": the translated blocks should run");
+                t.Equals(interpreted.blockCalls, 0, std::string(scenario.name) + ": another image should be interpreted");
+                t.IsTrue(vu1ArchStateEqual(translated.state, interpreted.state),
+                         std::string(scenario.name) + ": registers, flags, PC and cycle count should match");
+                t.IsTrue(translated.data == interpreted.data,
+                         std::string(scenario.name) + ": data memory should match");
+            }
+            // The full run ends through the E bit and leaves the loop's results behind.
+            const SynthResult full = runSynthProgram(true, 0x00u, 10000u);
+            t.Equals(full.state.vi[1], 3, "the loop should count to three");
+            t.IsTrue(full.state.ebit == false, "a finished program should clear the E-bit state");
+        });
+
+        tc.Run("fixed-schedule translated blocks behave exactly like the interpreter", [](TestCase &t)
+        {
+            const float values[3][2][4] = {
+                {{1.5f, 2.5f, -3.25f, 4.0f}, {0.5f, -1.0f, 8.0f, 0.125f}},
+                {{0.0f, -2.0f, 0.0f, 1.0f}, {3.0f, 0.0f, -0.0f, 2.0f}},          // zero flags, divide by zero
+                {{3.0e38f, 1.0e-38f, 2.0f, 1.0f}, {3.0e38f, 1.0e-38f, -2.0f, 1.0f}}, // overflow / underflow lanes
+            };
+            const uint64_t budgets[] = {100000u, 40u, 55u, 70u, 90u, 130u};
+            const char *compiledSwitch = std::getenv("PS2X_VU1_COMPILED");
+            const bool translatedEnabled = !(compiledSwitch != nullptr && compiledSwitch[0] == '0');
+            for (int set = 0; set < 3; ++set)
+            {
+                for (const uint64_t budget : budgets)
+                {
+                    for (const uint32_t startPc : {0x00u, 0x10u})
+                    {
+                        const std::string name = "values " + std::to_string(set) + ", budget " + std::to_string(budget) +
+                                                 ", start " + std::to_string(startPc);
+                        const FastResult translated =
+                            runFastProgram(true, values[set][0], values[set][1], startPc, budget);
+                        const FastResult interpreted =
+                            runFastProgram(false, values[set][0], values[set][1], startPc, budget);
+                        t.IsTrue(vu1ArchStateEqual(translated.state, interpreted.state),
+                                 name + ": registers, flags, PC and cycle count should match");
+                        t.IsTrue(translated.data == interpreted.data, name + ": data memory should match");
+                    }
+                }
+            }
+            // Blocks A-D take the fixed-schedule path; E is entered with a result it reads still in flight and F ends
+            // the program, so both go pair by pair.
+            if (translatedEnabled)
+                t.Equals(runFastProgram(true, values[0][0], values[0][1], 0u, 100000u).fastMask, 0x0F,
+                         "blocks A to D should run on the fixed schedule");
+        });
+
+#endif
+
         tc.Run("upper ADD applies the destination mask", [](TestCase &t)
         {
             Vu1Fixture fx;
@@ -2666,8 +3014,7 @@ void register_ps2_vu1_tests()
                         kicks.size(), codes.size(), static_cast<unsigned long long>(mismatches),
                         static_cast<unsigned long long>(totalCycles), bestMs,
                         bestMs * 1.0e6 / static_cast<double>(std::max<uint64_t>(1u, totalCycles)),
-                        bestMs * 1.0e3 / static_cast<double>(kicks.size()), rounds);
-            std::vector<std::pair<uint64_t, std::pair<double, uint64_t>>> ranked(perCode.begin(), perCode.end());
+                        bestMs * 1.0e3 / static_cast<double>(kicks.size()), rounds);            std::vector<std::pair<uint64_t, std::pair<double, uint64_t>>> ranked(perCode.begin(), perCode.end());
             std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second.first > b.second.first; });
             for (size_t i = 0u; i < ranked.size() && i < 8u; ++i)
                 std::printf("[vu1-replay]   program %016llx: %.2f ms, %llu cycles (%.1f ns/cycle)\n",
