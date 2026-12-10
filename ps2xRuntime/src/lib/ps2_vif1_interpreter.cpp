@@ -582,7 +582,20 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
-                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
+                // Fast path for the common vertex upload: plain 32-bit V2/V3/V4 elements, no mask, no row add,
+                // contiguous writes (CL == WL) that stay inside VU data memory. The generic loop below would
+                // reach the same bytes one lane at a time: components beyond the format keep the old value.
+                bool fastDone = false;
+                if (vl == 0u && components >= 2 && !maskEnable && (vif1_regs.mode == 0u || vif1_regs.mode == 3u) &&
+                    cl == wl && static_cast<uint64_t>(vuAddr) + writeVectorCount <= PS2_VU1_DATA_SIZE / 16u)
+                {
+                    const uint32_t copyBytes = static_cast<uint32_t>(components) * 4u;
+                    uint8_t *dst = m_vu1Data + static_cast<size_t>(vuAddr) * 16u;
+                    for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        std::memcpy(dst + static_cast<size_t>(i) * 16u, srcBase + static_cast<size_t>(i) * copyBytes, copyBytes);
+                    fastDone = true;
+                }
+                for (uint32_t writeIndex = 0; !fastDone && writeIndex < writeVectorCount; ++writeIndex)
                 {
                     const uint32_t cyclePos = writeIndex % wl;
                     const bool sourceAvailable = (cl >= wl) || (cyclePos < cl);
