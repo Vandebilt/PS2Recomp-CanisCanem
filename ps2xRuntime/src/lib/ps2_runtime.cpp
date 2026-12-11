@@ -48,12 +48,13 @@ static constexpr int FB_HEIGHT = 512;
 static constexpr int DEFAULT_DISPLAY_HEIGHT = 448;
 static constexpr uint32_t DEFAULT_FB_SIZE = FB_WIDTH * FB_HEIGHT * 4;
 static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x10000u);
+extern std::atomic<bool> g_ps2WideCapable; // set by EeScheduler.cpp when the Bully widescreen patch applies
 #if defined(PLATFORM_VITA)
 static constexpr int HOST_WINDOW_WIDTH = 960;
 static constexpr int HOST_WINDOW_HEIGHT = 544;
 #else
-static constexpr int HOST_WINDOW_WIDTH = FB_WIDTH;
-static constexpr int HOST_WINDOW_HEIGHT = DEFAULT_DISPLAY_HEIGHT;
+static constexpr int HOST_WINDOW_WIDTH = 1920;
+static constexpr int HOST_WINDOW_HEIGHT = 1080;
 #endif
 struct ElfHeader
 {
@@ -2633,9 +2634,19 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-        const float dstWidth = srcWidth * scale;
-        const float dstHeight = srcHeight * scale;
+        // Bully's widescreen patch squeezes the picture horizontally while 3D gameplay runs; show it 16:9 then and in
+        // the source aspect otherwise (menus, movies).
+        float displayAspect = srcWidth / srcHeight;
+        if (g_ps2WideCapable.load(std::memory_order_relaxed))
+        {
+            uint16_t squeezed = 0u;
+            if (const uint8_t *ram = m_memory.getRDRAM())
+                std::memcpy(&squeezed, ram + 0x22280Cu, sizeof(squeezed));
+            if (squeezed == 0xBEC0u)
+                displayAspect = 16.0f / 9.0f;
+        }
+        const float dstHeight = std::min(screenHeight, screenWidth / displayAspect);
+        const float dstWidth = dstHeight * displayAspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{
             (screenWidth - dstWidth) * 0.5f,

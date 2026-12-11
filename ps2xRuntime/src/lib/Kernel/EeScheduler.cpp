@@ -6,11 +6,51 @@
 #include "VBlankPacing.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+
+// Bully (SLUS-21269) widescreen: the data half of the PCSX2 "Widescreen 16:9" patch. The code half lives in the
+// recompiled functions (see ps2xRuntime/tools/bully_widescreen_patch.py). Off with PS2X_ASPECT=4:3.
+std::atomic<bool> g_ps2WideCapable{false}; // read by the presenter in ps2_runtime.cpp
+
+static void applyBullyWidescreenData(uint8_t *rdram)
+{
+    static const bool enabled = []
+    {
+        const char *mode = std::getenv("PS2X_ASPECT");
+        return !(mode != nullptr && std::strcmp(mode, "4:3") == 0);
+    }();
+    static int detected = -1;
+    if (!enabled || rdram == nullptr)
+        return;
+    if (detected < 0)
+    {
+        uint32_t luiAt = 0u, luiV0 = 0u, lbu = 0u;
+        std::memcpy(&luiAt, rdram + 0x22280Cu, 4);
+        std::memcpy(&luiV0, rdram + 0x1D4CF4u, 4);
+        std::memcpy(&lbu, rdram + 0x47163Cu, 4);
+        detected = ((luiAt & 0xFFFF0000u) == 0x3C010000u && (luiV0 & 0xFFFF0000u) == 0x3C020000u && lbu == 0x9063702Eu) ? 1 : 0;
+    }
+    if (detected != 1)
+        return;
+    g_ps2WideCapable.store(true, std::memory_order_relaxed);
+    uint16_t selector = 0u;
+    std::memcpy(&selector, rdram + 0x5E09B8u, 2);
+    float value = 0.0f;
+    if (selector == 0x0000u)
+        value = 220.0f;
+    else if (selector == 0xAAABu)
+        value = 171.0f;
+    else
+        return;
+    std::memcpy(rdram + 0x729748u, &value, 4);
+    std::memcpy(rdram + 0x72974Cu, &value, 4);
+}
 
 namespace
 {
@@ -1967,6 +2007,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        applyBullyWidescreenData(m_rdram);
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
