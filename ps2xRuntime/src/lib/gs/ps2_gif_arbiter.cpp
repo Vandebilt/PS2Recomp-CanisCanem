@@ -63,6 +63,17 @@ void GifArbiter::drain()
     m_queue.clear();
 }
 
+void GifArbiter::process(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)
+{
+    if (m_queue.empty() && data && sizeBytes >= 16u && m_processFn)
+    {
+        m_processFn(data, sizeBytes);
+        return;
+    }
+    submit(pathId, data, sizeBytes, path2DirectHl);
+    drain();
+}
+
 uint8_t GifArbiter::pathPriority(GifPathId id)
 {
     return static_cast<uint8_t>(id);

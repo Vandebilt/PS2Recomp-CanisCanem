@@ -386,6 +386,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
+    src/lib/ps2_gfx_thread.cpp
     src/lib/ps2_ipu.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_rom_device.cpp
@@ -440,13 +441,32 @@ target_sources(ps2_runtime PRIVATE
 )
 
 # VU1 microprograms translated ahead of time (tools/vu1gen.py writes the sources from a capture of the game). Pass them as
-# -DPS2X_VU1_PROGRAM_SOURCES="vu1_prog_<hash>.cpp;...;vu1_programs_register.cpp"; without them every program runs in the
+# -DPS2X_VU1_PROGRAM_SOURCES="vu1_<hash>.cpp;...;vu1_programs_register.cpp"; without them every program runs in the
 # interpreter, which gives the same results (PS2X_VU1_COMPILED=0 selects that at run time).
 set(PS2X_VU1_PROGRAM_SOURCES "" CACHE STRING "Generated VU1 microprogram sources (tools/vu1gen.py)")
 if(PS2X_VU1_PROGRAM_SOURCES)
     target_sources(ps2_runtime PRIVATE ${PS2X_VU1_PROGRAM_SOURCES})
     set_source_files_properties(${PS2X_VU1_PROGRAM_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")
+    if(MSVC)
+        # A program is one function of several thousand lines. Beyond some size MSVC stops keeping variables in registers,
+        # without a warning, and the result is seven times slower; this switch asks for the optimization at any size. It is
+        # a switch of the code generator, so these files stay out of link-time code generation.
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag(/d2OptimizeHugeFunctions PS2X_CXX_OPTIMIZES_HUGE_FUNCTIONS)
+        if(PS2X_CXX_OPTIMIZES_HUGE_FUNCTIONS)
+            set_property(SOURCE ${PS2X_VU1_PROGRAM_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "/GL-;/d2OptimizeHugeFunctions")
+        endif()
+    else()
+        set_property(SOURCE ${PS2X_VU1_PROGRAM_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
+endif()
+
+# Profiling aid: line information for the VU1 sources (with /DEBUG at link time a sampling profile can then be read
+# per source line). Off by default; the generated code is the same either way.
+option(PS2X_VU1_LINE_INFO "Compile the VU1 sources with line information (MSVC)" OFF)
+if(PS2X_VU1_LINE_INFO AND MSVC)
+    set_property(SOURCE ${PS2X_VU1_PROGRAM_SOURCES} src/lib/vu/ps2_vu1_core.cpp APPEND PROPERTY COMPILE_OPTIONS "/Z7")
 endif()
 
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
@@ -472,6 +492,15 @@ else()
     add_executable(ps2EntryRunner
         ${RUNNER_SRC_FILES}
     )
+endif()
+
+# Fast twins of the recompiled functions that weigh most: tools/eefast.py writes them from the recompiled sources, and they
+# take the place of the originals when the game starts (PS2X_EE_FAST=0 leaves the originals). Pass them as
+# -DPS2X_EE_FAST_SOURCES="ee_fast_0.cpp;...;ee_fast_register.cpp".
+set(PS2X_EE_FAST_SOURCES "" CACHE STRING "Generated fast twins of recompiled functions (tools/eefast.py)")
+if(PS2X_EE_FAST_SOURCES)
+    target_sources(ps2EntryRunner PRIVATE ${PS2X_EE_FAST_SOURCES})
+    set_source_files_properties(${PS2X_EE_FAST_SOURCES} PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 endif()
 
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
@@ -519,6 +548,19 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+
+# The GPU renderer for the Graphics Synthesizer, selected at run time with PS2X_GS_GPU=1; see cmake/ParallelGs.cmake.
+set(PS2X_PARALLEL_GS_DIR "" CACHE PATH "paraLLEl-GS checkout for the GPU renderer (empty: CPU rasterizer only)")
+if(PS2X_PARALLEL_GS_DIR)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ParallelGs.cmake")
+    ps2x_add_parallel_gs("${PS2X_PARALLEL_GS_DIR}")
+    add_library(ps2x_gs_gpu STATIC src/lib/gs/gs_gpu_renderer.cpp)
+    target_include_directories(ps2x_gs_gpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(ps2x_gs_gpu PRIVATE parallel-gs)
+    # PRIVATE keeps these off the compile lines of the recompiled game code.
+    target_link_libraries(ps2_runtime PRIVATE ps2x_gs_gpu)
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_PARALLEL_GS=1)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime

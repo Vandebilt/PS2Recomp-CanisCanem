@@ -267,10 +267,9 @@ public:
     static constexpr uint32_t kGeneratedCheckpointCycles = 32u;
     static constexpr uint32_t kGuestDispatchCycles = 8u;
     static constexpr uint64_t kDefaultTimeSliceCycles = 65536ull;
-    // Guest checkpoints arrive every few dozen cycles; running the IOP that often spent more time
-    // in its scheduler than in IRX code. One IOP time slice (256 IOP cycles) per batch keeps the
-    // processors within a few microseconds of each other.
-    static constexpr uint64_t kIopBatchEeCycles = 2048ull;
+    // Guest checkpoints arrive every few dozen cycles; running the IOP that often spent more time in its scheduler and in threads
+    // that poll the clock than in the rest of the IRX code. This is 28 microseconds, far below what a SIF transfer takes.
+    static constexpr uint64_t kIopBatchEeCycles = 8192ull;
     // EE timer / IPU time is applied in batches of this many EE cycles (and wherever the exact value matters).
     static constexpr uint64_t kTimerBatchCycles = 256ull;
 
@@ -419,6 +418,10 @@ private:
     void makeReady(GuestThread &thread, int result, bool interruptSafe);
     void requestPreemptionIfHigher(const GuestThread &readyThread, bool interruptSafe);
     void applyPendingPreemption();
+    // Handles what a checkpoint of the running guest has found due without giving up its calls. False when the scheduler has to
+    // take over instead, for instance to switch threads.
+    bool serviceInPlace();
+    bool runInvocationInPlace(GuestThread &owner);
     void processPendingEvents();
     void processDueDeadlines();
     void processEvent(const EeEvent &event);

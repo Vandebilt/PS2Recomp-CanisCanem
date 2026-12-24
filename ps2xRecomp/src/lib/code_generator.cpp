@@ -260,7 +260,25 @@ namespace ps2recomp
 
     std::string CodeGenerator::translateVUInstruction(const Instruction &inst)
     {
-        return VuTranslator(*this).translate(inst);
+        std::string code = VuTranslator(*this).translate(inst);
+        if (!m_vu0FlagsRead)
+        {
+            return code;
+        }
+
+        // An addition, subtraction or product also leaves its MAC and status flags (see runtime/ps2_vu0_flags.h). They
+        // are those of the operation that gives the result: the sum in a multiply-add.
+        for (const std::string_view operation : {"PS2_VADD", "PS2_VSUB", "PS2_VMUL"})
+        {
+            const std::string call = fmt::format("__m128 res = {}(", operation);
+            const size_t at = code.find(call);
+            if (at != std::string::npos)
+            {
+                return code.replace(at, call.size(),
+                                    fmt::format("__m128 res = {}_FLAGS(ctx, {}u, ", operation, static_cast<unsigned>(inst.vectorInfo.vectorField)));
+            }
+        }
+        return code;
     }
 
     CodeGenerator::AnalysisResult CodeGenerator::collectInternalBranchTargets(

@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/ps2_gfx_thread.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -12,10 +13,14 @@
 #include "ps2_log.h"
 #include <atomic>
 #include <algorithm>
+#include <bitset>
 #include <chrono>
 #include <string>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#endif
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
 #endif
 #include <condition_variable>
 #include <functional>
@@ -58,10 +63,12 @@ namespace
         kTimeSubmitOther,
         kTimeOther,
         kTimeIdle,
+        // Waiting for the raster workers after the caller ran out of bands to draw.
+        kTimeTail,
         kTimeCount,
     };
     const char *const kTimeNames[kTimeCount] = {"tracked", "untracked", "serialBatch", "alone", "clut", "transfer",
-                                                "upload", "capture", "clear", "submitOther", "other", "idle"};
+                                                "upload", "capture", "clear", "submitOther", "other", "idle", "tail"};
     const char *const kFlushNames[] = {"full", "targetChange", "targetOverlap", "readsPendingWrites", "writesPendingReads",
                                        "trackMismatch", "drawAlone", "clut", "transfer", "textureFlush", "capture", "idle",
                                        "readback", "other"};
@@ -74,6 +81,7 @@ namespace
         std::atomic<uint64_t> batchPrims[3]{};
         std::atomic<uint64_t> batchPixels[3]{};
         std::atomic<uint64_t> alonePrims{};
+        std::atomic<uint64_t> bandedPrims{};     // alone ones drawn by row bands all the same
         std::atomic<uint64_t> trackStart[2]{}; // a primitive sampling its own target, or a page queued ones draw
         std::atomic<uint32_t> trackSample[7]{};
         std::atomic<uint64_t> flushes[16]{};
@@ -139,15 +147,19 @@ namespace
         AloneStat &stat = aloneStats()[key];
         if (stat.count++ == 0u)
         {
-            char sample[320];
-            std::snprintf(sample, sizeof(sample), "fbp=%u fbw=%u zbp=%u tbp=%u tbw=%u tex=%ux%u box=%.0fx%.0f scis=%ux%u fst=%d clamp=%llx test=%llx alpha=%llx",
+            char sample[420];
+            std::snprintf(sample, sizeof(sample), "fbp=%u fbw=%u zbp=%u tbp=%u tbw=%u tex=%ux%u box=%.0fx%.0f scis=%ux%u fst=%d clamp=%llx test=%llx alpha=%llx uv=%u,%u-%u,%u xy=%.2f,%.2f-%.2f,%.2f",
                           static_cast<unsigned>(ctx.frame.fbp), static_cast<unsigned>(ctx.frame.fbw), static_cast<unsigned>(ctx.zbuf.zbp),
                           static_cast<unsigned>(ctx.tex0.tbp0), static_cast<unsigned>(ctx.tex0.tbw),
                           static_cast<unsigned>(state.textureWidth), static_cast<unsigned>(state.textureHeight),
                           static_cast<double>(maxX - minX), static_cast<double>(maxY - minY),
                           static_cast<unsigned>(ctx.scissor.x1), static_cast<unsigned>(ctx.scissor.y1), state.prim.fst ? 1 : 0,
                           static_cast<unsigned long long>(ctx.clamp), static_cast<unsigned long long>(ctx.test),
-                          static_cast<unsigned long long>(ctx.alpha));
+                          static_cast<unsigned long long>(ctx.alpha),
+                          static_cast<unsigned>(batch.vertices[0].u), static_cast<unsigned>(batch.vertices[0].v),
+                          static_cast<unsigned>(batch.vertices[1].u), static_cast<unsigned>(batch.vertices[1].v),
+                          static_cast<double>(batch.vertices[0].x - (ctx.xyoffset.ofx >> 4)), static_cast<double>(batch.vertices[0].y - (ctx.xyoffset.ofy >> 4)),
+                          static_cast<double>(batch.vertices[1].x - (ctx.xyoffset.ofx >> 4)), static_cast<double>(batch.vertices[1].y - (ctx.xyoffset.ofy >> 4)));
             stat.sample = sample;
         }
         stat.boxPixels += static_cast<double>(maxX - minX) * static_cast<double>(maxY - minY);
@@ -167,10 +179,10 @@ namespace
             return;
         s.last = now;
         const double perSec = 1.0 / seconds;
-        std::fprintf(stderr, "[gsstats] prims/s point=%.0f line=%.0f tri=%.0f tristrip=%.0f trifan=%.0f sprite=%.0f textured=%.0f alone=%.0f\n",
+        std::fprintf(stderr, "[gsstats] prims/s point=%.0f line=%.0f tri=%.0f tristrip=%.0f trifan=%.0f sprite=%.0f textured=%.0f alone=%.0f banded=%.0f\n",
                      take(s.prims[0]) * perSec, (take(s.prims[1]) + take(s.prims[2])) * perSec, take(s.prims[3]) * perSec,
                      take(s.prims[4]) * perSec, take(s.prims[5]) * perSec, take(s.prims[6]) * perSec, take(s.texturedPrims) * perSec,
-                     take(s.alonePrims) * perSec);
+                     take(s.alonePrims) * perSec, take(s.bandedPrims) * perSec);
         const char *batchNames[3] = {"tracked", "untracked", "serial"};
         for (int i = 0; i < 3; ++i)
         {
@@ -837,7 +849,7 @@ public:
         : m_participants(participants)
     {
         for (uint32_t index = 1; index < participants; ++index)
-            m_threads.emplace_back([this, index]() { loop(index); });
+            m_threads.emplace_back([this]() { loop(); });
     }
 
     ~RasterWorkers()
@@ -853,77 +865,93 @@ public:
 
     uint32_t participants() const { return m_participants; }
 
-    // Starts job on the worker threads only; the caller joins it with finish(), which also runs it on the
-    // calling thread so the caller helps with whatever is left instead of waiting.
-    void start(const std::function<void(uint32_t)> *job)
+    // Hands band(i) for i in [0, count), each once, to the worker threads, every thread taking the next band as
+    // it finishes one, so a band that was estimated low does not leave the others waiting. wait() joins them;
+    // band must stay valid until it returns.
+    void start(uint32_t count, const std::function<void(uint32_t)> *band)
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_job = job;
-            m_remaining = m_participants - 1u;
+            m_band = band;
+            m_count = count;
+            m_completed.store(0u, std::memory_order_relaxed);
             ++m_generation;
+            m_next.store(static_cast<uint64_t>(m_generation) << 32u, std::memory_order_relaxed);
         }
         m_start.notify_all();
     }
 
-    void finish()
+    // Draws on the calling thread the bands nobody has taken and returns once every band is drawn. Workers that
+    // wake up late find none left and are not waited for.
+    void wait()
     {
-        (*m_job)(0u);
+        drawBands(m_generation, m_count, m_band);
+        GSStatTimer timer(kTimeTail);
+        // The bands still being drawn often take less than a wakeup from the condition variable.
+        for (uint32_t spin = 0; spin < kSpins && !drawn(); ++spin)
+            pause();
+        if (drawn())
+            return;
         std::unique_lock<std::mutex> lock(m_mutex);
-        m_done.wait(lock, [this]() { return m_remaining == 0u; });
-        m_job = nullptr;
+        m_done.wait(lock, [this]() { return drawn(); });
     }
 
-    // Runs band(i) for i in [0, bands), each once, with every participant taking the next band as it
-    // finishes one, so a band that was estimated low does not leave the others waiting.
-    void runBands(uint32_t bands, const std::function<void(uint32_t)> &band)
+    void runBands(uint32_t count, const std::function<void(uint32_t)> &band)
     {
-        std::atomic<uint32_t> next{0u};
-        const std::function<void(uint32_t)> job = [&](uint32_t)
-        {
-            for (uint32_t i = next.fetch_add(1u, std::memory_order_relaxed); i < bands; i = next.fetch_add(1u, std::memory_order_relaxed))
-                band(i);
-        };
-        run(job);
-    }
-
-    // Runs job(i) for every participant; the caller is participant 0.
-    void run(const std::function<void(uint32_t)> &job)
-    {
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_job = &job;
-            m_remaining = m_participants - 1u;
-            ++m_generation;
-        }
-        m_start.notify_all();
-        job(0u);
-        std::unique_lock<std::mutex> lock(m_mutex);
-        m_done.wait(lock, [this]() { return m_remaining == 0u; });
-        m_job = nullptr;
+        start(count, &band);
+        wait();
     }
 
 private:
-    void loop(uint32_t index)
+    static constexpr uint32_t kSpins = 2000u;
+
+    static void pause()
     {
-        uint64_t seen = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    bool drawn() const { return m_completed.load(std::memory_order_acquire) == m_count; }
+
+    // Takes and draws bands of one generation until none is left. The generation in the claim counter keeps a
+    // thread that was held up from taking bands of a later batch with an earlier one's job.
+    void drawBands(uint32_t generation, uint32_t count, const std::function<void(uint32_t)> *band)
+    {
+        uint64_t claim = m_next.load(std::memory_order_relaxed);
+        while (static_cast<uint32_t>(claim >> 32u) == generation && static_cast<uint32_t>(claim) < count)
+        {
+            if (!m_next.compare_exchange_weak(claim, claim + 1u, std::memory_order_relaxed))
+                continue;
+            (*band)(static_cast<uint32_t>(claim));
+            if (m_completed.fetch_add(1u, std::memory_order_acq_rel) + 1u == count)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_done.notify_one();
+            }
+            claim = m_next.load(std::memory_order_relaxed);
+        }
+    }
+
+    void loop()
+    {
+        uint32_t seen = 0;
         for (;;)
         {
-            const std::function<void(uint32_t)> *job = nullptr;
+            const std::function<void(uint32_t)> *band = nullptr;
+            uint32_t count = 0;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_start.wait(lock, [&]() { return m_stop || m_generation != seen; });
                 if (m_stop)
                     return;
                 seen = m_generation;
-                job = m_job;
+                band = m_band;
+                count = m_count;
             }
-            (*job)(index);
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (--m_remaining == 0u)
-                    m_done.notify_one();
-            }
+            drawBands(seen, count, band);
         }
     }
 
@@ -932,9 +960,12 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_start;
     std::condition_variable m_done;
-    const std::function<void(uint32_t)> *m_job = nullptr;
-    uint64_t m_generation = 0;
-    uint32_t m_remaining = 0;
+    const std::function<void(uint32_t)> *m_band = nullptr;
+    uint32_t m_count = 0;
+    // The generation in the upper half, the next band to take in the lower.
+    std::atomic<uint64_t> m_next{0u};
+    std::atomic<uint32_t> m_completed{0u};
+    uint32_t m_generation = 0;
     bool m_stop = false;
 };
 
@@ -963,6 +994,18 @@ namespace
     // Below this, waking the workers costs more than drawing the batch on the calling thread.
     constexpr uint64_t kMinParallelPixels = 16384u;
 
+    // PS2X_GS_MIN_PARALLEL sets another threshold for batches, to measure the trade-off.
+    uint64_t minParallelBatchPixels()
+    {
+        static const uint64_t pixels = []() -> uint64_t
+        {
+            if (const char *value = std::getenv("PS2X_GS_MIN_PARALLEL"))
+                return static_cast<uint64_t>(std::max(1, std::atoi(value)));
+            return kMinParallelPixels;
+        }();
+        return pixels;
+    }
+
     // T8H/T4HL/T4HH texels are the top byte of 32-bit words, which RGB24/Z24 writes never change, so such a
     // texture can share pages with a 24-bit colour or depth buffer without depending on what is drawn.
     bool readsTopByteOnly(uint32_t psm)
@@ -984,6 +1027,22 @@ namespace
     bool anyPage(const GSMem::PageBits &pages, const PageSpan &span)
     {
         return pages.anyInSpan(span.first, span.count);
+    }
+
+    // Calls run(first, last) for each run of consecutive set bits.
+    template <size_t N, typename Run>
+    void forEachRun(const std::bitset<N> &bits, Run &&run)
+    {
+        for (size_t first = 0; first < N; ++first)
+        {
+            if (!bits[first])
+                continue;
+            size_t last = first;
+            while (last + 1u < N && bits[last + 1u])
+                ++last;
+            run(static_cast<uint32_t>(first), static_cast<uint32_t>(last));
+            first = last;
+        }
     }
 
     struct PixelBounds
@@ -1119,6 +1178,84 @@ namespace
         rect.valid = true;
         return rect;
     }
+
+    // The texture coordinate, in texels, DrawSprite samples at each column and row of a sprite.
+    struct SpriteTexelCoordinates
+    {
+        float u0 = 0.0f;
+        float v0 = 0.0f;
+        float u1 = 0.0f;
+        float v1 = 0.0f;
+        float width = 1.0f;
+        float height = 1.0f;
+        // The sprite's first column and row before clipping.
+        int left = 0;
+        int top = 0;
+        int texW = 1;
+        int texH = 1;
+        bool fst = false;
+
+        explicit SpriteTexelCoordinates(const GSPrimitiveBatch &batch)
+        {
+            const GSDrawState &state = batch.state;
+            const GSVertex &a = batch.vertices[0];
+            const GSVertex &b = batch.vertices[1];
+            const int ofx = state.context.xyoffset.ofx >> 4;
+            const int ofy = state.context.xyoffset.ofy >> 4;
+            const int xa = static_cast<int>(a.x) - ofx, xb = static_cast<int>(b.x) - ofx;
+            const int ya = static_cast<int>(a.y) - ofy, yb = static_cast<int>(b.y) - ofy;
+            left = std::min(xa, xb);
+            top = std::min(ya, yb);
+            width = static_cast<float>(std::max(1, std::max(xa, xb) - left));
+            height = static_cast<float>(std::max(1, std::max(ya, yb) - top));
+            texW = state.textureWidth;
+            texH = state.textureHeight;
+            fst = state.prim.fst;
+            if (fst)
+            {
+                u0 = static_cast<float>(a.u >> 4);
+                v0 = static_cast<float>(a.v >> 4);
+                u1 = static_cast<float>(b.u >> 4);
+                v1 = static_cast<float>(b.v >> 4);
+            }
+            else
+            {
+                const float qa = fabsQ(a.q);
+                const float qb = fabsQ(b.q);
+                u0 = (a.s / qa) * static_cast<float>(texW);
+                v0 = (a.t / qa) * static_cast<float>(texH);
+                u1 = (b.s / qb) * static_cast<float>(texW);
+                v1 = (b.t / qb) * static_cast<float>(texH);
+            }
+        }
+
+        float column(int x) const
+        {
+            const float tx = (static_cast<float>(x - left) + 0.5f) / width;
+            return sample(u0 + (u1 - u0) * tx, texW);
+        }
+
+        float row(int y) const
+        {
+            const float ty = (static_cast<float>(y - top) + 0.5f) / height;
+            return sample(v0 + (v1 - v0) * ty, texH);
+        }
+
+    private:
+        // Texel coordinates depend only on the column or the row: FST ones round to a sixteenth of a texel, S,T,Q ones
+        // go through a normalisation, exactly as SampleTexture applies them to each pixel.
+        float sample(float texel, int size) const
+        {
+            if (fst)
+            {
+                const int fixed = static_cast<int>((texel * 16.0f) + 0.5f);
+                return static_cast<float>(static_cast<uint16_t>(clampInt(fixed, 0, 0xFFFF))) / 16.0f;
+            }
+            const float normalized = texel / static_cast<float>(size);
+            const float invQ = 1.0f / fabsQ(1.0f);
+            return normalized * invQ * static_cast<float>(size);
+        }
+    };
 
     // The texels along one axis that sampling coordinates in [lo, hi] can read, from lowMargin texels below the one holding
     // lo to highMargin above the one holding hi. False when the wrap mode can send a read anywhere in the texture, or the
@@ -1397,16 +1534,52 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     const bool selfAlias = reach.selfAlias;
     const bool trackable = reach.trackable;
 
+    auto push = [this](const GSPrimitiveBatch &primitive, const PixelBounds &box, int32_t clutIndex)
+    {
+        m_pendingClutIndex.push_back(clutIndex);
+        m_pending.push_back(primitive);
+        // A row of slack on each side: bands only use this to skip primitives that cannot reach them.
+        m_pendingRows.push_back(box.empty() ? RowRange{0, -1} : RowRange{box.y0 - 1, box.y1 + 1});
+        addRowWeights(m_pendingRowWeights, box);
+        m_pendingPixels += box.area();
+    };
+
     if (reach.alone != PrimitiveReach::Alone::No)
     {
         FlushPendingUnlocked(FlushReason::DrawAlone);
-        GSStatTimer timer(kTimeAlone);
         if (gsStatsEnabled())
         {
             gsStats().alonePrims.fetch_add(1u, std::memory_order_relaxed);
             recordAloneStat(reach.alone == PrimitiveReach::Alone::SharedMemory ? 0u : 1u, batch, reach.aloneDetail);
         }
-        DrawPrimitive(batch);
+        GSMem::PageBits fetched;
+        int headEnd = 0;
+        const AloneSplit split = SplitAloneSprite(batch, fetched, headEnd);
+        if (split == AloneSplit::No)
+        {
+            GSStatTimer timer(kTimeAlone);
+            DrawPrimitive(batch);
+            return;
+        }
+        GSPrimitiveBatch rows = batch;
+        if (headEnd > 0)
+        {
+            GSPrimitiveBatch head = batch;
+            head.state.context.scissor.y1 = static_cast<decltype(head.state.context.scissor.y1)>(headEnd - 1);
+            GSStatTimer timer(kTimeAlone);
+            DrawPrimitive(head);
+            rows.state.context.scissor.y0 = static_cast<decltype(rows.state.context.scissor.y0)>(headEnd);
+        }
+        // A batch of its own, drawn by row bands while the caller queues on; the next batch waits for it. One that
+        // fetches pages it writes is tracked, which leaves the texture cache's copy of them as a serial draw would.
+        if (gsStatsEnabled())
+            gsStats().bandedPrims.fetch_add(1u, std::memory_order_relaxed);
+        m_pendingTracked = split == AloneSplit::OwnTexel;
+        markPages(m_pendingWritePages, frame);
+        markPages(m_pendingWritePages, depth);
+        m_pendingTexturePages = fetched;
+        push(rows, primitiveBounds(rows), -1);
+        FlushPendingAsyncUnlocked(FlushReason::DrawAlone);
         return;
     }
 
@@ -1430,9 +1603,10 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
         const bool writesPendingReads = anyPage(m_pendingFullTexturePages, frame) || anyPage(m_pendingFullTexturePages, depth) ||
                                         anyPage(m_pendingTexturePages, frameTop) || anyPage(m_pendingTexturePages, depthTop);
         const bool tracked = m_pendingTracked || aliasesPending();
-        // An untracked batch that already let a palette load read VRAM cannot become tracked (see LoadClutNow).
+        // An untracked batch that already let a palette load read VRAM, or a TEXFLUSH through, cannot become tracked
+        // (see LoadClutNow and TextureFlushNow).
         const bool canTrack = m_pendingTrackable && trackable && spanKey == m_pendingSpanKey &&
-                              (m_pendingTracked || m_pendingClutReadIndex == 0u);
+                              (m_pendingTracked || (m_pendingClutReadIndex == 0u && m_pendingCacheFlushIndex == 0u));
         FlushReason reason = FlushReason::Count;
         if (targetKey != m_pendingTargetKey)
             reason = FlushReason::TargetChange;
@@ -1496,12 +1670,7 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
         }
         clutIndex = static_cast<int32_t>(m_pendingCluts.size() - 1u);
     }
-    m_pendingClutIndex.push_back(clutIndex);
-    m_pending.push_back(batch);
-    // A row of slack on each side: bands only use this to skip primitives that cannot reach them.
-    m_pendingRows.push_back(bounds.empty() ? RowRange{0, -1} : RowRange{bounds.y0 - 1, bounds.y1 + 1});
-    addRowWeights(m_pendingRowWeights, bounds);
-    m_pendingPixels += bounds.area();
+    push(batch, bounds, clutIndex);
     if (m_pending.size() >= kMaxPendingPrimitives || m_pendingPixels >= kMaxPendingPixels)
         FlushPendingAsyncUnlocked(FlushReason::Full);
 }
@@ -1513,6 +1682,120 @@ bool GSCpuBackend::DrawsAlone(const GSPrimitiveBatch &batch)
     return analyzePrimitive(batch, primitiveBounds(batch)).alone != PrimitiveReach::Alone::No;
 }
 
+bool GSCpuBackend::DrawsAloneInBands(const GSPrimitiveBatch &batch, int *headEnd)
+{
+    GSMem::PageBits fetched;
+    int first = 0;
+    const bool split = DrawsAlone(batch) && SplitAloneSprite(batch, fetched, first) != AloneSplit::No;
+    if (headEnd)
+        *headEnd = first;
+    return split;
+}
+
+GSCpuBackend::AloneSplit GSCpuBackend::SplitAloneSprite(const GSPrimitiveBatch &batch, GSMem::PageBits &fetched, int &headEnd)
+{
+    headEnd = 0;
+    const GSDrawState &state = batch.state;
+    const auto &ctx = state.context;
+    const auto &tex = ctx.tex0;
+    // Direct colour textures only: a frame's words are then texels as they are, and no palette is involved.
+    if (state.prim.type != GS_PRIM_SPRITE || !state.prim.tme || batch.vertexCount < 2u ||
+        (tex.psm != GS_PSM_CT32 && tex.psm != GS_PSM_CT24))
+        return AloneSplit::No;
+    const SpriteRect rect = spriteRect(batch);
+    if (!rect.valid || static_cast<uint64_t>(rect.x1 - rect.x0 + 1) * static_cast<uint64_t>(rect.y1 - rect.y0 + 1) < kMinParallelPixels)
+        return AloneSplit::No;
+    // Pixels past the buffer's width share words with pixels of later rows.
+    const uint32_t fbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
+    if (static_cast<uint32_t>(rect.x1) >= fbw * 64u)
+        return AloneSplit::No;
+    const PrimitiveReach reach = analyzePrimitive(batch, primitiveBounds(batch));
+    if (spansOverlap(reach.frame, reach.depth))
+        return AloneSplit::No;
+
+    // The texels the columns fetch, those among them that weigh in the result, and the rows' likewise further down.
+    constexpr size_t kAxisTexels = 1024u;
+    using Texels = std::bitset<kAxisTexels>;
+    Texels fetchedColumns, weighedColumns, fetchedRows;
+    bool ownColumns = true;
+    auto inRange = [](int texel)
+    { return texel >= 0 && texel < static_cast<int>(kAxisTexels); };
+    // A neighbour weighed by nothing cannot change the result.
+    auto weighsNeighbour = [&state](const TextureAxis &axis)
+    { return state.linearFilter && axis.frac > 0.0f; };
+    const SpriteTexelCoordinates coords(batch);
+    const uint64_t clamp = ctx.clamp;
+    const uint8_t wrapU = static_cast<uint8_t>(clamp & 0x3u);
+    const uint8_t wrapV = static_cast<uint8_t>((clamp >> 2) & 0x3u);
+    const uint16_t minU = static_cast<uint16_t>((clamp >> 4) & 0x3FFu);
+    const uint16_t maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
+    const uint16_t minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
+    const uint16_t maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
+    for (int x = rect.x0; x <= rect.x1; ++x)
+    {
+        const TextureAxis axis = PrepareTextureAxis(coords.column(x), state.textureWidth, wrapU, minU, maxU, state.linearFilter);
+        if (!inRange(axis.c0) || (state.linearFilter && !inRange(axis.c1)))
+            return AloneSplit::No;
+        fetchedColumns.set(static_cast<size_t>(axis.c0));
+        weighedColumns.set(static_cast<size_t>(axis.c0));
+        ownColumns = ownColumns && axis.c0 == x && (!weighsNeighbour(axis) || axis.c1 == x);
+        if (state.linearFilter)
+        {
+            fetchedColumns.set(static_cast<size_t>(axis.c1));
+            if (weighsNeighbour(axis))
+                weighedColumns.set(static_cast<size_t>(axis.c1));
+        }
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> columnRuns;
+    forEachRun(weighedColumns, [&](uint32_t u0, uint32_t u1)
+               { columnRuns.emplace_back(u0, u1); });
+    // Whether the weighed columns of texel row v lie in a span.
+    auto rowTouches = [&](int v, const PageSpan &span)
+    {
+        const uint32_t row = static_cast<uint32_t>(v);
+        return std::any_of(columnRuns.begin(), columnRuns.end(), [&](const auto &run)
+                           { return spansOverlap(pageSpan(tex.tbp0, tex.tbw, tex.psm, run.first, row, run.second, row), span); });
+    };
+    const bool sameWords = tex.tbp0 == GSInternal::framePageBaseToBlock(ctx.frame.fbp) && tex.tbw == fbw &&
+                           (ctx.frame.psm == GS_PSM_CT32 || ctx.frame.psm == GS_PSM_CT24);
+    // Split rows run in any order, so none may weigh a word another of them writes, its own aside; the rows up to the
+    // last one that does are drawn first, in order, as a serial draw would.
+    int first = rect.y0;
+    for (int y = rect.y0; y <= rect.y1; ++y)
+    {
+        const TextureAxis axis = PrepareTextureAxis(coords.row(y), state.textureHeight, wrapV, minV, maxV, state.linearFilter);
+        if (!inRange(axis.c0) || (state.linearFilter && !inRange(axis.c1)))
+            return AloneSplit::No;
+        const bool neighbour = weighsNeighbour(axis);
+        const bool readsWritten = rowTouches(axis.c0, reach.frame) || rowTouches(axis.c0, reach.depth) ||
+                                  (neighbour && (rowTouches(axis.c1, reach.frame) || rowTouches(axis.c1, reach.depth)));
+        const bool ownWordOnly = sameWords && ownColumns && axis.c0 == y && (!neighbour || axis.c1 == y) && !rowTouches(axis.c0, reach.depth);
+        if (readsWritten && !ownWordOnly)
+        {
+            first = y + 1;
+            fetchedRows.reset();
+            continue;
+        }
+        fetchedRows.set(static_cast<size_t>(axis.c0));
+        if (state.linearFilter)
+            fetchedRows.set(static_cast<size_t>(axis.c1));
+    }
+    if (static_cast<uint64_t>(rect.x1 - rect.x0 + 1) * static_cast<uint64_t>(rect.y1 - first + 1) < kMinParallelPixels)
+        return AloneSplit::No;
+    headEnd = first > rect.y0 ? first : 0;
+
+    fetched.reset();
+    forEachRun(fetchedColumns, [&](uint32_t u0, uint32_t u1)
+               { forEachRun(fetchedRows, [&](uint32_t v0, uint32_t v1)
+                            { markPages(fetched, pageSpan(tex.tbp0, tex.tbw, tex.psm, u0, v0, u1, v1)); }); });
+    if (!anyPage(fetched, reach.frame) && !anyPage(fetched, reach.depth))
+        return AloneSplit::Disjoint;
+    if (!GSMem::TargetPixelOffset(ctx.frame.psm) || !GSMem::TargetPixelOffset(ctx.zbuf.psm))
+        return AloneSplit::No;
+    return AloneSplit::OwnTexel;
+}
+
 void GSCpuBackend::ClearPendingUnlocked()
 {
     m_pending.clear();
@@ -1521,6 +1804,7 @@ void GSCpuBackend::ClearPendingUnlocked()
     m_pendingRows.clear();
     m_pendingClutGeneration = UINT64_MAX;
     m_pendingClutReadIndex = 0u;
+    m_pendingCacheFlushIndex = 0u;
     m_pendingWritePages.reset();
     m_pendingTexturePages.reset();
     m_pendingFramePages.reset();
@@ -1558,7 +1842,7 @@ void GSCpuBackend::WaitInFlightUnlocked()
     if (!f.inlineBand)
     {
         GSStatTimer timer(f.tracked ? kTimeTracked : kTimeUntracked);
-        m_workers->finish();
+        m_workers->wait();
     }
     f.active = false;
     for (uint32_t i = 0; i < f.bandStats.size(); ++i)
@@ -1583,7 +1867,7 @@ void GSCpuBackend::FlushPendingAsyncUnlocked(FlushReason reason)
     if (statsEnabled)
         gsStats().flushes[static_cast<size_t>(reason)].fetch_add(1u, std::memory_order_relaxed);
 
-    bool parallel = m_pendingPixels >= kMinParallelPixels && RasterParticipants() > 1u;
+    bool parallel = m_pendingPixels >= minParallelBatchPixels() && RasterParticipants() > 1u;
     // A tracked batch too small to wake the workers is still drawn as a band, on this thread: drawn serially
     // it would get palette loads queued in between wrong (see LoadClutNow).
     bool inlineBand = false;
@@ -1624,9 +1908,14 @@ void GSCpuBackend::FlushPendingAsyncUnlocked(FlushReason reason)
     {
         for (size_t i = 0; i < m_pending.size(); ++i)
         {
+            // Where the last TEXFLUSH the batch queued through dropped the cached page.
+            if (i != 0u && i == m_pendingCacheFlushIndex)
+                m_texturePageCache.Invalidate();
             const int32_t clutIndex = m_pendingClutIndex[i];
             DrawPrimitive(m_pending[i], clutIndex >= 0 ? m_pendingCluts[static_cast<size_t>(clutIndex)].data() : nullptr);
         }
+        if (m_pendingCacheFlushIndex == m_pending.size())
+            m_texturePageCache.Invalidate();
     }
     ClearPendingUnlocked();
 }
@@ -1673,19 +1962,18 @@ void GSCpuBackend::LaunchInFlight(bool tracked, bool inlineBand)
     f.clutIndex.swap(m_pendingClutIndex);
     f.primRows.swap(m_pendingRows);
     f.clutReadIndex = m_pendingClutReadIndex;
-    f.next.store(0u, std::memory_order_relaxed);
-    f.job = [this, bands](uint32_t)
-    {
-        for (uint32_t i = m_inflight.next.fetch_add(1u, std::memory_order_relaxed); i < bands;
-             i = m_inflight.next.fetch_add(1u, std::memory_order_relaxed))
-            RasterizeInFlightBand(m_inflight.order[i]);
-    };
+    f.cacheFlushIndex = m_pendingCacheFlushIndex;
+    f.cacheFlushed = false;
+    f.writePages = m_pendingWritePages;
+    f.readPages = m_pendingTexturePages;
+    f.band = [this](uint32_t i)
+    { RasterizeInFlightBand(m_inflight.order[i]); };
     f.active = true;
     f.inlineBand = inlineBand;
     if (inlineBand)
         RasterizeInFlightBand(0u);
     else
-        m_workers->start(&f.job);
+        m_workers->start(bands, &f.band);
 }
 
 void GSCpuBackend::RasterizeInFlightBand(uint32_t index)
@@ -1827,7 +2115,8 @@ void GSCpuBackend::FinishUntracked()
             best = static_cast<int>(i);
     }
     uint32_t lastPage = 0u;
-    if (best >= 0 && traces[static_cast<size_t>(best)].primitive >= f.clutReadIndex &&
+    if (best >= 0 && !f.cacheFlushed && traces[static_cast<size_t>(best)].primitive >= f.clutReadIndex &&
+        traces[static_cast<size_t>(best)].primitive >= f.cacheFlushIndex &&
         m_bandCaches[static_cast<size_t>(best)].CachedPage(lastPage))
         m_texturePageCache.SetLivePage(lastPage);
 }
@@ -2344,8 +2633,18 @@ void GSCpuBackend::FlushNow()
 void GSCpuBackend::TextureFlushNow()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::TextureFlush);
+    // Queued primitives read VRAM in place, so they can stay queued: dropping the cached page now only matters to
+    // those that sample a stale copy of it, and the batch notes where the flush fell for the page the cache ends on.
+    // Tracked batches rebuild the cache from what they read, so they are drawn first.
+    uint32_t cached = 0u;
+    const bool staleSampled = !m_texturePageCache.MatchesVram(m_vram) && m_texturePageCache.CachedPage(cached) &&
+                              m_pendingTexturePages.test((cached / GSMem::TexturePageCache::kPageSize) % 512u);
+    if (m_pendingTracked || (m_inflight.active && m_inflight.tracked) || staleSampled)
+        FlushPendingUnlocked(FlushReason::TextureFlush);
     m_texturePageCache.Invalidate();
+    m_pendingCacheFlushIndex = m_pending.size();
+    if (m_inflight.active)
+        m_inflight.cacheFlushed = true;
 }
 
 void GSCpuBackend::SyncNow(GSSyncReason)
@@ -3537,33 +3836,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
         const int texW = state.textureWidth;
         const int texH = state.textureHeight;
 
-        float u0f, v0f, u1f, v1f;
-        if (state.prim.fst)
-        {
-            u0f = static_cast<float>(v0.u >> 4);
-            v0f = static_cast<float>(v0.v >> 4);
-            u1f = static_cast<float>(v1.u >> 4);
-            v1f = static_cast<float>(v1.v >> 4);
-        }
-        else
-        {
-            const float q0 = fabsQ(v0.q);
-            const float q1 = fabsQ(v1.q);
-            u0f = (v0.s / q0) * static_cast<float>(texW);
-            v0f = (v0.t / q0) * static_cast<float>(texH);
-            u1f = (v1.s / q1) * static_cast<float>(texW);
-            v1f = (v1.t / q1) * static_cast<float>(texH);
-        }
-
-        float spriteW = static_cast<float>(spanX);
-        float spriteH = static_cast<float>(spanY);
-        if (spriteW < 1.0f)
-            spriteW = 1.0f;
-        if (spriteH < 1.0f)
-            spriteH = 1.0f;
-
-        // Texel coordinates depend only on the column or the row, so wrap them once per axis
-        // with exactly the arithmetic SampleTexture applies to each pixel.
+        // Texel coordinates depend only on the column or the row, so wrap them once per axis.
+        const SpriteTexelCoordinates coords(batch);
         const uint64_t clamp = ctx.clamp;
         const uint8_t wrapU = static_cast<uint8_t>(clamp & 0x3u);
         const uint8_t wrapV = static_cast<uint8_t>((clamp >> 2) & 0x3u);
@@ -3571,36 +3845,19 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
         const uint16_t maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
         const uint16_t minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
         const uint16_t maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
-        auto axisCoordinate = [&](float texF, int size) -> float
-        {
-            if (state.prim.fst)
-            {
-                const int fixed = static_cast<int>((texF * 16.0f) + 0.5f);
-                const uint16_t sample = static_cast<uint16_t>(clampInt(fixed, 0, 0xFFFF));
-                return static_cast<float>(sample) / 16.0f;
-            }
-            const float normalized = texF / static_cast<float>(size);
-            const float invQ = 1.0f / fabsQ(1.0f);
-            return normalized * invQ * static_cast<float>(size);
-        };
-
         thread_local std::vector<TextureAxis> columns;
         columns.resize(static_cast<size_t>(drawX1 - drawX0 + 1));
         for (int x = drawX0; x <= drawX1; ++x)
         {
-            float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
-            float texUf = u0f + (u1f - u0f) * tx;
             columns[static_cast<size_t>(x - drawX0)] =
-                PrepareTextureAxis(axisCoordinate(texUf, texW), texW, wrapU, minU, maxU, state.linearFilter);
+                PrepareTextureAxis(coords.column(x), texW, wrapU, minU, maxU, state.linearFilter);
         }
 
         const PixelPipeline pipe = MakePixelPipeline(state, raster);
         const TextureSampler sampler = MakeTextureSampler(state, *raster.cache, raster.clut);
         for (int y = raster.firstRow(drawY0); y <= raster.lastRow(drawY1); ++y)
         {
-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
-            float texVf = v0f + (v1f - v0f) * ty;
-            const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH), texH, wrapV, minV, maxV, state.linearFilter);
+            const TextureAxis row = PrepareTextureAxis(coords.row(y), texH, wrapV, minV, maxV, state.linearFilter);
 
             if (raster.batched)
             {
@@ -4081,10 +4338,35 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch, const RasterContext &
     }
 }
 
+void GSCpuBackend::SettleBeforeUpload()
+{
+    const auto &buffer = m_transfer.bitbltbuf;
+    const uint32_t x = m_transfer.trxpos.dsax;
+    const uint32_t y = m_transfer.trxpos.dsay;
+    const uint32_t width = std::max<uint32_t>(m_transfer.trxreg.rrw, 1u);
+    const uint32_t height = std::max<uint32_t>(m_transfer.trxreg.rrh, 1u);
+    // Coordinates past 2048 wrap to the start of the buffer, which a span does not express.
+    const bool wraps = x + width > 2048u || y + height > 2048u;
+    const PageSpan written = pageSpan(buffer.dbp, std::max<uint32_t>(buffer.dbw, 1u), buffer.dpsm, x, y,
+                                      x + width - 1u, y + height - 1u);
+    // Tracked batches rebuild the texture cache from VRAM once drawn, so no transfer overtakes them.
+    if (!m_pending.empty() && (wraps || m_pendingTracked || anyPage(m_pendingWritePages, written) ||
+                               anyPage(m_pendingTexturePages, written)))
+    {
+        FlushPendingUnlocked(FlushReason::Transfer);
+        return;
+    }
+    if (m_inflight.active && (wraps || m_inflight.tracked || anyPage(m_inflight.writePages, written) ||
+                              anyPage(m_inflight.readPages, written)))
+        WaitInFlightUnlocked();
+}
+
 void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
+    // Host-to-local data is settled as it arrives; the other directions move data right away.
+    if (command.direction != 0u)
+        FlushPendingUnlocked(FlushReason::Transfer);
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
     m_transferState.y = command.trxpos.dsay;
@@ -4103,11 +4385,11 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
         return;
+    SettleBeforeUpload();
 
     const uint32_t dbp = m_transfer.bitbltbuf.dbp;
     const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
@@ -4515,6 +4797,8 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
         std::lock_guard<std::mutex> lock(m_queueMutex);
         behind = m_queueCompleted < m_queueSubmitted;
     }
+    // Drawing still queued on the graphics thread leaves live VRAM mid-frame just the same.
+    behind = behind || ps2gfx::busy();
     bool captured = false;
     {
         // The capture taken at this vblank pairs the display registers with the memory the game had

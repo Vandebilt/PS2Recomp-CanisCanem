@@ -1,5 +1,9 @@
 #include "runtime/ps2_memory.h"
+#include <cstdlib>
+#include <new>
+#include "ps2_watched_memory.h"
 #include "runtime/ps2_address.h"
+#include "runtime/ps2_gfx_thread.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include "ps2_path3_queue.h"
@@ -13,6 +17,21 @@
 
 namespace
 {
+    // The guest bytes of a normal-mode DMA, wrapped and split where the inline paths split them.
+    void appendWrapped(std::vector<std::vector<uint8_t>> &out, const uint8_t *memory, uint32_t memorySize,
+                       uint32_t source, uint64_t bytes)
+    {
+        while (bytes > 0u)
+        {
+            if (source >= memorySize)
+                source = 0u;
+            const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(bytes, memorySize - source));
+            out.emplace_back(memory + source, memory + source + chunk);
+            bytes -= chunk;
+            source += chunk;
+        }
+    }
+
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
     {
         if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes) > static_cast<uint64_t>(regionSize))
@@ -250,9 +269,11 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    if (ps2gfx::active(*this))
+        ps2gfx::stop();
     if (m_rdram)
     {
-        delete[] m_rdram;
+        ps2_watched::release(m_rdram);
         m_rdram = nullptr;
     }
 
@@ -299,9 +320,10 @@ PS2Memory::~PS2Memory()
 
 bool PS2Memory::initialize(size_t ramSize)
 {
+    ps2gfx::waitIdle(*this);
     auto cleanup = [this]()
     {
-        delete[] m_rdram;
+        ps2_watched::release(m_rdram);
         delete[] m_scratchpad;
         delete[] iop_ram;
         delete[] m_gsVRAM;
@@ -340,8 +362,9 @@ bool PS2Memory::initialize(size_t ramSize)
     try
     {
         // Allocate main RAM
-        m_rdram = new uint8_t[ramSize];
-        std::memset(m_rdram, 0, ramSize);
+        m_rdram = ps2_watched::allocate(ramSize, std::getenv("PS2X_EE_CHECK") != nullptr); // see ps2_ee_check.h
+        if (m_rdram == nullptr)
+            throw std::bad_alloc();
 
         // Allocate scratchpad
         m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];
@@ -580,9 +603,13 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
     }
     if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
     {
+        ps2gfx::waitIdle(*this); // the graphics thread uploads and runs VU1
         return ptr;
     }
-    return mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    const uint8_t *ptr = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    if (ptr)
+        ps2gfx::waitIdle(*this);
+    return ptr;
 }
 
 uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
@@ -995,6 +1022,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         {
             // CSR: bits 0..1 of the low dword are write-one-to-clear status bits.
             // Done as a single atomic RMW -- see writeCsrHalf's comment.
+            if (off == 0u && (value & 0x3u) != 0u)
+                ps2gfx::waitIdle(*this);
             writeCsrHalf(gs_regs.csr, off, value);
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
@@ -1054,6 +1083,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         {
             // CSR: bits 0..1 are write-one-to-clear status bits. Done as a single
             // atomic RMW -- see writeCsrFull's comment.
+            if ((value & 0x3u) != 0u)
+                ps2gfx::waitIdle(*this);
             writeCsrFull(gs_regs.csr, value);
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
@@ -1117,7 +1148,18 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     {
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
-        processVIF1Data(fifoData, sizeof(fifoData));
+        if (ps2gfx::active(*this) && ps2gfx::canDefer())
+        {
+            ps2gfx::Job job;
+            job.vif1Fifo = true;
+            job.vif1.emplace_back(fifoData, fifoData + sizeof(fifoData));
+            ps2gfx::submit(std::move(job));
+        }
+        else
+        {
+            ps2gfx::waitIdle(*this);
+            processVIF1Data(fifoData, sizeof(fifoData));
+        }
         return;
     }
     if (!scratch && physAddr == 0x10007010u) // IPU_in_FIFO
@@ -1213,6 +1255,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
+            if (off == 0u && (value & 0x3u) != 0u)
+                ps2gfx::waitIdle(*this);
             writeCsrHalf(gs_regs.csr, off, value);
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
@@ -1252,6 +1296,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
+        ps2gfx::waitIdle(*this); // VIF1 registers belong to the graphics thread
         m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
 
         switch (address)
@@ -1381,7 +1426,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // and leaves stale texels in VRAM.
                     constexpr int kMaxChainTags = 1 << 20;
                     constexpr size_t kMaxChainBytes = 64u * 1024u * 1024u;
-                    std::vector<uint8_t> chainBuf;
+                    // A frame's chain is a megabyte or two in hundreds of pieces: growing the buffer piece by piece copied it
+                    // over and over, so it starts with room for one like the longest of the last few.
+                    static size_t s_chainRoom = 0u;
+                    std::vector<uint8_t> chainBuf = ps2gfx::takeBuffer(s_chainRoom);
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1586,6 +1634,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         pt.fromScratchpad = false;
                         pt.srcAddr = 0;
                         pt.qwc = 0;
+                        s_chainRoom = std::max(chainBuf.size(), s_chainRoom - s_chainRoom / 16u);
                         pt.chainData = std::move(chainBuf);
                         if (channelBase == 0x1000A000)
                         {
@@ -2032,6 +2081,14 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 
 void PS2Memory::processPendingTransfers()
 {
+    // With the graphics thread, the GIF and VIF1 work becomes a job holding its own copy of the data; the channels
+    // still complete here. A VIF1 transfer towards memory (CHCR.DIR=0) reads results, so it runs inline.
+    const bool vif1ReadsBack = !m_pendingVif1Transfers.empty() && (m_ioRegisters[0x10009000u] & 0x1u) == 0u;
+    const bool defer = ps2gfx::active(*this) && !vif1ReadsBack && ps2gfx::canDefer();
+    if (!defer)
+        ps2gfx::waitIdle(*this);
+    ps2gfx::Job job;
+
     const bool hadGif = !m_pendingGifTransfers.empty();
     uint32_t observedGifQwc = 0u;
     for (const auto &transfer : m_pendingGifTransfers)
@@ -2056,7 +2113,10 @@ void PS2Memory::processPendingTransfers()
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            if (defer)
+                job.path3.push_back(std::move(p.chainData));
+            else
+                submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
         }
         else if (p.qwc > 0)
         {
@@ -2071,7 +2131,14 @@ void PS2Memory::processPendingTransfers()
             {
                 continue;
             }
-            if (p.fromScratchpad)
+            if (defer)
+            {
+                m_seenGifCopy = true;
+                m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+                appendWrapped(job.path3, p.fromScratchpad ? m_scratchpad : m_rdram,
+                              p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE, srcPhys, sizeBytes);
+            }
+            else if (p.fromScratchpad)
             {
                 uint32_t bytesLeft = sizeBytes;
                 while (bytesLeft >= 16)
@@ -2176,7 +2243,10 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (defer)
+                job.vif1.push_back(std::move(p.chainData));
+            else
+                processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
         {
@@ -2191,7 +2261,12 @@ void PS2Memory::processPendingTransfers()
             {
                 continue;
             }
-            if (p.fromScratchpad)
+            if (defer)
+            {
+                appendWrapped(job.vif1, p.fromScratchpad ? m_scratchpad : m_rdram,
+                              p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE, srcPhys, sizeBytes);
+            }
+            else if (p.fromScratchpad)
             {
                 uint32_t bytesLeft = sizeBytes;
                 while (bytesLeft > 0)
@@ -2229,7 +2304,9 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingVif1Transfers.clear();
 
-    if (m_gifArbiter)
+    if (defer)
+        ps2gfx::submit(std::move(job));
+    else if (m_gifArbiter)
         m_gifArbiter->drain();
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
@@ -2301,6 +2378,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 {
     if (!data || sizeBytes < 16)
         return;
+    ps2gfx::waitIdle(*this);
 
     if (pathId == GifPathId::Path3)
     {
@@ -2313,13 +2391,12 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         flushMaskedPath3Packets(false);
     }
 
-    if (m_gifArbiter)
+    if (m_gifArbiter && drainImmediately)
+        m_gifArbiter->process(pathId, data, sizeBytes, path2DirectHl);
+    else if (m_gifArbiter)
         m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
     else if (m_gifPacketCallback)
         m_gifPacketCallback(data, sizeBytes);
-
-    if (m_gifArbiter && drainImmediately)
-        m_gifArbiter->drain();
 }
 
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
@@ -2358,6 +2435,7 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    ps2gfx::waitIdle(*this);
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -2554,6 +2632,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
 
 bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    ps2gfx::waitIdle(*this);
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -2702,7 +2781,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         // effective PATH3 mask controlled by the VIF1 MSKPATH3 command.
         stat = (stat & ~0xFu) |
                (mode & 0x1u) |
-               (m_path3Masked ? 0x2u : 0u) |
+               (ps2gfx::observedPath3Mask(*this) ? 0x2u : 0u) |
                (mode & 0x4u) |
                (ctrl & 0x8u);
         return stat;

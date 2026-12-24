@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ps2_read_ahead.h"
 #include "ps2x/iop/iop_host.h"
 #include "ps2_audio_stream.h"
 
@@ -102,9 +103,10 @@ private:
     uint64_t m_nextToken = 1;
     struct HostFile
     {
-        std::FILE *stream = nullptr;
+        uint64_t number = 0u; // in m_readAhead
         uint64_t size = 0u;
     };
+    ReadAhead m_readAhead;
     mutable std::mutex m_hostFileMutex;
     std::unordered_map<uint64_t, HostFile> m_hostFiles;
     uint64_t m_nextHostFileHandle = 1u;

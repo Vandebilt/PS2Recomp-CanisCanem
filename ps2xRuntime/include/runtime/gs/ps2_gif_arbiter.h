@@ -33,6 +33,8 @@ public:
     void submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
 
     void drain();
+    // submit and drain in one step. With nothing waiting, which is nearly always, the packet is not even copied.
+    void process(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
     bool empty() const { return m_queue.empty(); }
 
 private:

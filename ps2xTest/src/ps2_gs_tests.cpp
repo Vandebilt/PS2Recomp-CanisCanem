@@ -4202,6 +4202,491 @@ void register_ps2_gs_tests()
             t.IsTrue(GSCpuBackend::DrawsAlone(copy(280u)), "a copy onto the buffer it reads is drawn alone");
         });
 
+        tc.Run("GS splits full-screen passes that read only their own pixel of what they write into row bands", [](TestCase &t)
+        {
+            // The passes a 640x448 3D scene runs over its own frame: added onto itself, halved into an offscreen buffer
+            // at page 280 and blended back, all with 1024x1024 textures, which as declared wrap onto the frame.
+            auto pass = [](uint32_t fbp, uint32_t texPage, uint32_t width, uint32_t u0, uint32_t u1, bool linear)
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                state.prim.type = GS_PRIM_SPRITE;
+                state.prim.tme = true;
+                state.prim.fst = true;
+                state.linearFilter = linear;
+                auto &ctx = state.context;
+                ctx.frame.fbp = fbp;
+                ctx.frame.fbw = 10u;
+                ctx.frame.psm = GS_PSM_CT32;
+                ctx.zbuf.zbp = 280u;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.zbuf.zmask = true;
+                ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                ctx.scissor = {0u, 639u, 0u, 447u};
+                ctx.tex0.tbp0 = texPage * 32u;
+                ctx.tex0.tbw = 10u;
+                ctx.tex0.psm = GS_PSM_CT32;
+                state.textureWidth = 1024u;
+                state.textureHeight = 1024u;
+                batch.vertexCount = 2u;
+                batch.vertices[1].x = static_cast<float>(width);
+                batch.vertices[1].y = 448.0f;
+                batch.vertices[0].u = static_cast<uint16_t>(u0 * 16u);
+                batch.vertices[1].u = static_cast<uint16_t>(u1 * 16u);
+                batch.vertices[1].v = static_cast<uint16_t>(448u * 16u);
+                return batch;
+            };
+
+            const GSPrimitiveBatch added = pass(140u, 140u, 640u, 0u, 640u, false);
+            t.IsTrue(GSCpuBackend::DrawsAlone(added), "a pass over its own buffer is not batched with others");
+            t.IsTrue(GSCpuBackend::DrawsAloneInBands(added), "a pass that adds a frame onto itself reads each pixel's own word");
+            t.IsTrue(GSCpuBackend::DrawsAloneInBands(pass(140u, 140u, 640u, 0u, 640u, true)),
+                     "bilinear at texel centres weighs the neighbouring pixels by nothing");
+            const GSPrimitiveBatch halved = pass(280u, 140u, 320u, 0u, 640u, true);
+            t.IsTrue(GSCpuBackend::DrawsAlone(halved), "as declared, the halved copy's texture runs onto the buffer it writes");
+            t.IsTrue(GSCpuBackend::DrawsAloneInBands(halved), "the halved copy only weighs texels of the frame it reads");
+            // Its rows stop a texel short, so as declared its filter wraps to texel row 1023, on the display buffer.
+            GSPrimitiveBatch blended = pass(0u, 280u, 640u, 0u, 320u, true);
+            blended.vertices[1].v = static_cast<uint16_t>(447u * 16u);
+            t.IsTrue(GSCpuBackend::DrawsAlone(blended), "as declared, the offscreen texture wraps onto the display buffer");
+            t.IsTrue(GSCpuBackend::DrawsAloneInBands(blended), "its far-edge column lies off the frame it writes");
+
+            t.IsTrue(!GSCpuBackend::DrawsAloneInBands(pass(140u, 140u, 640u, 1u, 641u, false)),
+                     "reading the pixel right of the one written depends on the draw order");
+            t.IsTrue(!GSCpuBackend::DrawsAloneInBands(pass(140u, 140u, 640u, 0u, 320u, true)),
+                     "a magnified copy of itself reads pixels other than its own");
+            // The game's quarter-size blur blended back: rows 0 and 1 filter texel row 1023, which lies on rows of the
+            // frame drawn later, so they are drawn first, on their own, and the rest split.
+            GSPrimitiveBatch quarter = pass(0u, 280u, 640u, 0u, 160u, true);
+            quarter.state.context.scissor.x1 = 635u;
+            quarter.vertices[0].u = quarter.vertices[0].v = 8u;
+            quarter.vertices[1].u = 2552u;
+            quarter.vertices[1].v = 1784u;
+            int headEnd = -1;
+            t.IsTrue(GSCpuBackend::DrawsAlone(quarter), "the quarter-size blend reads the frame through the wrap");
+            t.IsTrue(GSCpuBackend::DrawsAloneInBands(quarter, &headEnd), "only its first rows read what it draws");
+            t.Equals(headEnd, 2, "rows 0 and 1 go first");
+            headEnd = -1;
+            t.IsTrue(GSCpuBackend::DrawsAloneInBands(halved, &headEnd), "the halved copy needs no rows first");
+            t.Equals(headEnd, 0, "no row goes first");
+            GSPrimitiveBatch wrapped = pass(0u, 280u, 640u, 0u, 320u, false);
+            wrapped.vertices[0].v = static_cast<uint16_t>(576u * 16u);
+            wrapped.vertices[1].v = static_cast<uint16_t>(1024u * 16u);
+            t.IsTrue(!GSCpuBackend::DrawsAloneInBands(wrapped), "rows reading the frame down to the bottom stay in order");
+            GSPrimitiveBatch writesDepth = pass(0u, 280u, 640u, 0u, 640u, false);
+            writesDepth.state.context.zbuf.zmask = false;
+            t.IsTrue(!GSCpuBackend::DrawsAloneInBands(writesDepth), "writing depth over the pages it samples keeps it in order");
+        });
+
+        tc.Run("GS passes over their own frame split into row bands leave VRAM as drawing them one at a time does", [](TestCase &t)
+        {
+            // Post-process passes over the frame and an offscreen buffer mixed with flat draws into both and with small
+            // sprites that sample the pages the passes drew last, with and without TEXFLUSH between them.
+            auto render = [](uint32_t threads, bool async)
+            {
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                uint32_t seed = 0x5EEDFACEu;
+                auto next = [&seed]()
+                {
+                    seed = seed * 1664525u + 1013904223u;
+                    return seed >> 8u;
+                };
+                for (uint8_t &byte : vram)
+                    byte = static_cast<uint8_t>(next());
+
+                GSCpuBackend gs;
+                gs.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+                gs.SetRasterThreads(threads);
+                gs.SetAsync(async);
+
+                for (int i = 0; i < 90; ++i)
+                {
+                    GSPrimitiveBatch batch{};
+                    GSDrawState &state = batch.state;
+                    auto &ctx = state.context;
+                    state.prim.type = GS_PRIM_SPRITE;
+                    state.prim.fst = true;
+                    ctx.frame.fbw = 10u;
+                    ctx.frame.psm = GS_PSM_CT32;
+                    ctx.zbuf.zbp = 280u;
+                    ctx.zbuf.psm = GS_PSM_Z24;
+                    ctx.zbuf.zmask = true;
+                    ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                    ctx.scissor = {0u, 639u, 0u, 447u};
+                    ctx.alpha = 0x80ull << 32u | ((next() % 2u) != 0u ? 0x44u : 0x48u);
+                    ctx.tex0.tbw = 10u;
+                    ctx.tex0.psm = GS_PSM_CT32;
+                    ctx.tex0.tcc = 1u;
+                    ctx.tex0.tfx = static_cast<uint8_t>(next() % 2u);
+                    state.textureWidth = 1024u;
+                    state.textureHeight = 1024u;
+                    batch.vertexCount = 2u;
+                    for (GSVertex &vertex : batch.vertices)
+                    {
+                        vertex.r = static_cast<uint8_t>(next());
+                        vertex.g = static_cast<uint8_t>(next());
+                        vertex.b = static_cast<uint8_t>(next());
+                        vertex.a = static_cast<uint8_t>(0x30u + next() % 0x50u);
+                    }
+                    auto place = [&](uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1)
+                    {
+                        batch.vertices[0].x = static_cast<float>(x);
+                        batch.vertices[0].y = static_cast<float>(y);
+                        batch.vertices[1].x = static_cast<float>(x + w);
+                        batch.vertices[1].y = static_cast<float>(y + h);
+                        batch.vertices[0].u = static_cast<uint16_t>(u0 * 16u);
+                        batch.vertices[0].v = static_cast<uint16_t>(v0 * 16u);
+                        batch.vertices[1].u = static_cast<uint16_t>(u1 * 16u);
+                        batch.vertices[1].v = static_cast<uint16_t>(v1 * 16u);
+                    };
+
+                    const uint32_t frame = (next() % 2u) != 0u ? 0u : 140u;
+                    // A texel short, a pass reads other rows than its own.
+                    const uint32_t bottom = (next() % 2u) != 0u ? 448u : 447u;
+                    const uint32_t kind = next() % 8u;
+                    state.prim.tme = kind != 0u;
+                    state.prim.abe = (next() % 2u) != 0u;
+                    state.linearFilter = (next() % 2u) != 0u;
+                    ctx.frame.fbp = frame;
+                    ctx.tex0.tbp0 = frame * 32u;
+                    switch (kind)
+                    {
+                    case 0u: // flat rectangles into a display buffer or the offscreen one
+                        if ((next() % 2u) != 0u)
+                            ctx.frame.fbp = 280u;
+                        place(next() % 600u, next() % 420u, 40u, 28u, 0u, 0u, 0u, 0u);
+                        break;
+                    case 1u: // added onto itself
+                    case 2u:
+                        place(0u, 0u, 640u, 448u, 0u, 0u, 640u, bottom);
+                        break;
+                    case 3u: // halved into the offscreen buffer
+                        state.linearFilter = true;
+                        ctx.frame.fbp = 280u;
+                        place(0u, 0u, 320u, 448u, 0u, 0u, 640u, bottom);
+                        break;
+                    case 4u: // blended back, from half size or as the game does from a quarter
+                        ctx.tex0.tbp0 = 280u * 32u;
+                        place(0u, 0u, 640u, 448u, 0u, 0u, 320u, bottom);
+                        if ((next() % 2u) != 0u)
+                        {
+                            ctx.scissor.x1 = 635u;
+                            // Starting a few rows down, its first rows are a partial group, which the workers take last:
+                            // only drawing them first keeps them ahead of the rows they read.
+                            const uint32_t top = next() % 8u;
+                            place(0u, top, 640u, 448u - top, 0u, 0u, 0u, 0u);
+                            batch.vertices[0].u = batch.vertices[0].v = 8u;
+                            batch.vertices[1].u = 2552u;
+                            batch.vertices[1].v = 1784u;
+                        }
+                        break;
+                    case 5u: // passes that depend on the draw order and must not be split
+                        place(0u, 0u, 640u, 448u, 1u, 0u, 641u, 448u);
+                        break;
+                    default: // small sprites sampling the bottom-right page a pass drew, into a buffer of their own
+                    {
+                        const uint32_t page = ((next() % 3u) == 0u ? 280u + 13u * 10u + 4u : frame + 13u * 10u + 9u);
+                        ctx.frame.fbp = 440u;
+                        ctx.tex0.tbp0 = page * 32u;
+                        ctx.tex0.tbw = 1u;
+                        state.textureWidth = 64u;
+                        state.textureHeight = 32u;
+                        state.linearFilter = false;
+                        const uint32_t column = (next() % 8u) * 64u;
+                        place(column, 0u, 64u, 32u, 0u, 0u, 64u, 32u);
+                        break;
+                    }
+                    }
+                    gs.Submit(batch);
+                    if (next() % 6u == 0u)
+                        gs.TextureFlush();
+                }
+                std::vector<uint8_t> out;
+                gs.SnapshotVram(out);
+                return out;
+            };
+
+            const std::vector<uint8_t> serial = render(1u, false);
+            t.IsTrue(serial == render(4u, false), "banded passes must leave VRAM as drawing them one at a time does");
+            t.IsTrue(serial == render(8u, false), "any number of row ranges must leave VRAM as drawing them one at a time does");
+            t.IsTrue(serial == render(4u, true), "a GS thread must leave VRAM as drawing them one at a time does");
+        });
+
+        tc.Run("GS keeps primitives queued through uploads and TEXFLUSH that leave their pages alone", [](TestCase &t)
+        {
+            // A 640x448 frame covers pages 0-139; the textures sit at pages 300 and 301.
+            constexpr size_t kFrameBytes = 140u * 8192u;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSCpuBackend gs;
+            gs.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            gs.SetRasterThreads(4u);
+
+            auto sprite = [](uint32_t x, bool textured)
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                state.prim.type = GS_PRIM_SPRITE;
+                state.prim.tme = textured;
+                state.prim.fst = true;
+                auto &ctx = state.context;
+                ctx.frame.fbw = 10u;
+                ctx.frame.psm = GS_PSM_CT32;
+                ctx.zbuf.zbp = 420u;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.zbuf.zmask = true;
+                ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                ctx.scissor = {0u, 639u, 0u, 447u};
+                ctx.tex0.tbp0 = 300u * 32u;
+                ctx.tex0.tbw = 1u;
+                ctx.tex0.psm = GS_PSM_CT32;
+                ctx.tex0.tcc = 1u;
+                ctx.tex0.tfx = 1u; // DECAL
+                state.textureWidth = 64u;
+                state.textureHeight = 32u;
+                batch.vertexCount = 2u;
+                for (GSVertex &vertex : batch.vertices)
+                {
+                    vertex.r = vertex.g = vertex.b = 0x40u;
+                    vertex.a = 0x80u;
+                }
+                batch.vertices[0].x = static_cast<float>(x);
+                batch.vertices[1].x = static_cast<float>(x + 16u);
+                batch.vertices[1].y = 16.0f;
+                batch.vertices[1].u = batch.vertices[1].v = 16u * 16u;
+                return batch;
+            };
+            // A 64x32 CT32 rectangle starting at block `block`; a page is 32 blocks.
+            auto upload = [&gs](uint32_t block, uint8_t value)
+            {
+                GSTransferCommand transfer{};
+                transfer.bitbltbuf.dbp = block;
+                transfer.bitbltbuf.dbw = 1u;
+                transfer.bitbltbuf.dpsm = GS_PSM_CT32;
+                transfer.trxreg.rrw = 64u;
+                transfer.trxreg.rrh = 32u;
+                transfer.direction = 0u;
+                gs.BeginTransfer(transfer);
+                const std::vector<uint8_t> data(64u * 32u * 4u, value);
+                gs.UploadImage(data.data(), static_cast<uint32_t>(data.size()));
+            };
+            auto frameUntouched = [&vram]
+            { return std::all_of(vram.begin(), vram.begin() + kFrameBytes, [](uint8_t byte)
+                                 { return byte == 0u; }); };
+
+            upload(300u * 32u, 0x5Au);
+            gs.Submit(sprite(0u, false));
+            upload(301u * 32u, 0x11u);
+            t.IsTrue(frameUntouched(), "an upload to pages the queued primitive neither reads nor draws leaves it queued");
+            gs.TextureFlush();
+            t.IsTrue(frameUntouched(), "a TEXFLUSH leaves it queued too");
+            gs.Submit(sprite(64u, true));
+            upload(300u * 32u, 0xA5u);
+            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 10u, 64u, 0u), 0x5A5A5A5Au,
+                     "an upload over a queued primitive's texture draws it first");
+
+            // Frame page 3 holds pixels 192-255 of the first 32 rows.
+            gs.Submit(sprite(192u, false));
+            upload(3u * 32u, 0x22u);
+            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 10u, 192u, 0u), 0x22222222u,
+                     "an upload over a queued primitive's pixels lands after them");
+
+            // From the middle of page 300 the rectangle spills into page 301.
+            upload(301u * 32u, 0x33u);
+            GSPrimitiveBatch spilled = sprite(128u, true);
+            spilled.state.context.tex0.tbp0 = 301u * 32u;
+            gs.Submit(spilled);
+            upload(300u * 32u + 16u, 0x44u);
+            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 10u, 128u, 0u), 0x33333333u,
+                     "an unaligned upload that spills into a queued primitive's texture draws it first");
+        });
+
+        tc.Run("GS uploads, palette loads and TEXFLUSH between queued draws leave VRAM as doing them one at a time does", [](TestCase &t)
+        {
+            // Sprites into two frame buffers sample CT32 and T8 textures in pages 300-305 with palettes in pages 310 and
+            // 311, while uploads rewrite those pages (mostly without a TEXFLUSH) and a few sprites draw into them.
+            auto render = [](uint32_t threads, bool async)
+            {
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                uint32_t seed = 0x7EC5F1EDu;
+                auto next = [&seed]()
+                {
+                    seed = seed * 1664525u + 1013904223u;
+                    return seed >> 8u;
+                };
+                for (uint8_t &byte : vram)
+                    byte = static_cast<uint8_t>(next());
+
+                GSCpuBackend gs;
+                gs.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+                gs.SetRasterThreads(threads);
+                gs.SetAsync(async);
+
+                // Uploads a random rectangle of one page, sometimes in two IMAGE packets.
+                auto upload = [&gs, &next](uint32_t page, uint32_t psm)
+                {
+                    const bool indexed = psm == GS_PSM_T8;
+                    const uint32_t width = indexed ? 128u : 64u;
+                    const uint32_t height = indexed ? 64u : 32u;
+                    GSTransferCommand transfer{};
+                    transfer.bitbltbuf.dbp = page * 32u;
+                    transfer.bitbltbuf.dbw = indexed ? 2u : 1u;
+                    transfer.bitbltbuf.dpsm = static_cast<uint8_t>(psm);
+                    const bool whole = (next() % 3u) != 0u;
+                    transfer.trxpos.dsax = static_cast<uint16_t>(whole ? 0u : (next() % (width / 2u)) & ~7u);
+                    transfer.trxpos.dsay = static_cast<uint16_t>(whole ? 0u : next() % (height / 2u));
+                    transfer.trxreg.rrw = static_cast<uint16_t>(whole ? width : width / 2u);
+                    transfer.trxreg.rrh = static_cast<uint16_t>(whole ? height : height / 2u);
+                    transfer.direction = 0u;
+                    gs.BeginTransfer(transfer);
+                    std::vector<uint8_t> data(transfer.trxreg.rrw * transfer.trxreg.rrh * (indexed ? 1u : 4u));
+                    for (uint8_t &byte : data)
+                        byte = static_cast<uint8_t>(next());
+                    const uint32_t size = static_cast<uint32_t>(data.size());
+                    const uint32_t first = (next() % 4u) == 0u ? size / 2u : size;
+                    gs.UploadImage(data.data(), first);
+                    if (first < size)
+                        gs.UploadImage(data.data() + first, size - first);
+                };
+
+                // Uploads in any format from any block, whose pages the check must find too.
+                auto wildUpload = [&gs, &next]()
+                {
+                    static constexpr uint32_t kFormats[] = {GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S,
+                                                            GS_PSM_T8, GS_PSM_T4, GS_PSM_T8H, GS_PSM_T4HL,
+                                                            GS_PSM_T4HH, GS_PSM_Z32, GS_PSM_Z24, GS_PSM_Z16,
+                                                            GS_PSM_Z16S};
+                    static constexpr uint32_t kBits[] = {32u, 24u, 16u, 16u, 8u, 4u, 8u, 4u, 4u, 32u, 24u, 16u, 16u};
+                    const uint32_t format = next() % 13u;
+                    GSTransferCommand transfer{};
+                    transfer.bitbltbuf.dbp = 296u * 32u + next() % (10u * 32u);
+                    transfer.bitbltbuf.dbw = static_cast<uint8_t>(1u + next() % 3u);
+                    transfer.bitbltbuf.dpsm = static_cast<uint8_t>(kFormats[format]);
+                    transfer.trxpos.dsax = static_cast<uint16_t>((next() % 96u) & ~7u);
+                    transfer.trxpos.dsay = static_cast<uint16_t>(next() % 80u);
+                    transfer.trxreg.rrw = static_cast<uint16_t>(8u + ((next() % 64u) & ~7u));
+                    transfer.trxreg.rrh = static_cast<uint16_t>(1u + next() % 40u);
+                    transfer.direction = 0u;
+                    gs.BeginTransfer(transfer);
+                    std::vector<uint8_t> data(transfer.trxreg.rrw * transfer.trxreg.rrh * kBits[format] / 8u);
+                    for (uint8_t &byte : data)
+                        byte = static_cast<uint8_t>(next());
+                    gs.UploadImage(data.data(), static_cast<uint32_t>(data.size()));
+                };
+
+                uint32_t lastSampled = 0u;
+                int forced = -1;
+                for (int i = 0; i < 3000; ++i)
+                {
+                    const uint32_t op = next() % 16u;
+                    const uint32_t slot = forced >= 0 ? static_cast<uint32_t>(forced) : next() % 6u;
+                    const bool indexed = slot >= 4u;
+                    if (op == 4u)
+                    {
+                        // The latest texture drawn with is rewritten after a TEXFLUSH and drawn with again.
+                        gs.TextureFlush();
+                        upload(300u + lastSampled, lastSampled >= 4u ? GS_PSM_T8 : GS_PSM_CT32);
+                        forced = static_cast<int>(lastSampled);
+                        continue;
+                    }
+                    forced = -1;
+                    if (op == 0u)
+                    {
+                        upload(300u + slot, indexed ? GS_PSM_T8 : GS_PSM_CT32);
+                        continue;
+                    }
+                    if (op == 1u)
+                    {
+                        upload(310u + next() % 2u, GS_PSM_CT32);
+                        continue;
+                    }
+                    if (op == 2u)
+                    {
+                        gs.TextureFlush();
+                        continue;
+                    }
+                    if (op == 5u)
+                    {
+                        wildUpload();
+                        continue;
+                    }
+
+                    GSPrimitiveBatch batch{};
+                    GSDrawState &state = batch.state;
+                    auto &ctx = state.context;
+                    state.prim.type = GS_PRIM_SPRITE;
+                    state.prim.fst = true;
+                    state.prim.tme = (next() % 4u) != 0u;
+                    state.prim.abe = (next() % 3u) == 0u;
+                    state.linearFilter = (next() % 3u) == 0u;
+                    ctx.frame.fbp = (next() % 2u) != 0u ? 0u : 140u;
+                    ctx.frame.fbw = 10u;
+                    ctx.frame.psm = GS_PSM_CT32;
+                    ctx.zbuf.zbp = 340u;
+                    ctx.zbuf.psm = GS_PSM_Z24;
+                    ctx.zbuf.zmask = (next() % 8u) != 0u;
+                    ctx.test = (1ull << 17u) | (1ull << 16u); // ZTE, ZTST = ALWAYS
+                    ctx.scissor = {0u, 639u, 0u, 447u};
+                    ctx.alpha = 0x80ull << 32u | 0x44u;
+                    ctx.tex0.tbp0 = (300u + slot) * 32u;
+                    ctx.tex0.tbw = indexed ? 2u : 1u;
+                    ctx.tex0.psm = indexed ? GS_PSM_T8 : GS_PSM_CT32;
+                    ctx.tex0.tcc = 1u;
+                    ctx.tex0.tfx = static_cast<uint8_t>(next() % 2u);
+                    state.textureWidth = indexed ? 128u : 64u;
+                    state.textureHeight = indexed ? 64u : 32u;
+                    batch.vertexCount = 2u;
+                    for (GSVertex &vertex : batch.vertices)
+                    {
+                        vertex.r = static_cast<uint8_t>(next());
+                        vertex.g = static_cast<uint8_t>(next());
+                        vertex.b = static_cast<uint8_t>(next());
+                        vertex.a = static_cast<uint8_t>(0x30u + next() % 0x50u);
+                    }
+                    uint32_t width = 8u + next() % 200u;
+                    uint32_t height = 8u + next() % 96u;
+                    uint32_t x = next() % (640u - width);
+                    uint32_t y = next() % (448u - height);
+                    if (op == 3u)
+                    {
+                        // Into a texture page.
+                        ctx.frame.fbp = 300u + next() % 6u;
+                        ctx.frame.fbw = 1u;
+                        ctx.zbuf.zmask = true;
+                        width = 8u + next() % 32u;
+                        height = 4u + next() % 16u;
+                        x = next() % (64u - width);
+                        y = next() % (32u - height);
+                    }
+                    batch.vertices[0].x = static_cast<float>(x);
+                    batch.vertices[0].y = static_cast<float>(y);
+                    batch.vertices[1].x = static_cast<float>(x + width);
+                    batch.vertices[1].y = static_cast<float>(y + height);
+                    batch.vertices[0].u = static_cast<uint16_t>((next() % state.textureWidth) * 16u);
+                    batch.vertices[0].v = static_cast<uint16_t>((next() % state.textureHeight) * 16u);
+                    batch.vertices[1].u = static_cast<uint16_t>(batch.vertices[0].u + width * 8u);
+                    batch.vertices[1].v = static_cast<uint16_t>(batch.vertices[0].v + height * 8u);
+                    if (state.prim.tme)
+                        lastSampled = slot;
+                    if (state.prim.tme && indexed)
+                    {
+                        ctx.tex0.cbp = (310u + next() % 2u) * 32u;
+                        ctx.tex0.cpsm = GS_PSM_CT32;
+                        ctx.tex0.cld = 1u;
+                        gs.LoadClut(ctx.tex0, GSTexClutReg{});
+                    }
+                    gs.Submit(batch);
+                }
+                std::vector<uint8_t> out;
+                gs.SnapshotVram(out);
+                return out;
+            };
+
+            const std::vector<uint8_t> serial = render(1u, false);
+            t.IsTrue(serial == render(4u, false), "queued draws must see uploads, palettes and TEXFLUSH where serial draws do");
+            t.IsTrue(serial == render(8u, false), "any number of row ranges must leave VRAM as drawing them one at a time does");
+            t.IsTrue(serial == render(4u, true), "a GS thread must leave VRAM as drawing them one at a time does");
+        });
+
         tc.Run("GS bounds the texels a sprite reads by its filtering margin and by dividing S and T by Q", [](TestCase &t)
         {
             // A small sprite sampling a 128x64 texture at page 400, which is two pages wide: page 401 holds columns 64..127

@@ -67,6 +67,11 @@ public:
     // Whether Submit draws this primitive at once and on its own, in order, instead of queueing it with others for
     // banded rasterization: its colour and depth share memory, or it samples memory its own writes change.
     [[nodiscard]] static bool DrawsAlone(const GSPrimitiveBatch &batch);
+    // Whether a primitive DrawsAlone keeps out of batches is still split into row bands: a large sprite whose pixels
+    // read, of the memory it writes, at most their own word with any weight, as post-process passes over their own
+    // buffer do, and ones whose declared texture only wraps onto the buffers. headEnd receives the first row split:
+    // the rows before it are drawn first on their own, or 0 when none need to be.
+    [[nodiscard]] static bool DrawsAloneInBands(const GSPrimitiveBatch &batch, int *headEnd = nullptr);
 
 private:
     struct Command
@@ -231,6 +236,18 @@ private:
     void DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *clut = nullptr);
     void DrawPrimitiveRows(const GSPrimitiveBatch &batch, const RasterContext &raster);
     void PrepareTexturePageCache(const GSDrawState &state);
+    // How a sprite DrawsAlone keeps out of batches can be split into row bands.
+    enum class AloneSplit : uint8_t
+    {
+        No,
+        // The split rows fetch nothing from the pages the sprite writes.
+        Disjoint,
+        // Of what they write together they weigh at most each pixel's own word; drawn tracked (see FinishTracked).
+        OwnTexel,
+    };
+    // fetched receives the pages the split rows sample, headEnd the first of them: the rows before it read words
+    // that other rows write and are drawn first on their own (0 when none do).
+    static AloneSplit SplitAloneSprite(const GSPrimitiveBatch &batch, GSMem::PageBits &fetched, int &headEnd);
     void QueuePrimitive(const GSPrimitiveBatch &batch);
     // Rasterizes everything queued and waits for it, so VRAM and the texture cache are current.
     void FlushPendingUnlocked(FlushReason reason = FlushReason::Other);
@@ -243,6 +260,9 @@ private:
     void FinishTracked();
     void FinishUntracked();
     void ClearPendingUnlocked();
+    // A host-to-local transfer writes VRAM as soon as it runs, so only the queued and in-flight work that reads or
+    // draws the pages it writes is finished first; the rest keeps accumulating.
+    void SettleBeforeUpload();
     uint32_t RasterParticipants() const;
     void DrawSprite(const GSPrimitiveBatch &batch, const RasterContext &raster);
     void DrawTriangle(const GSPrimitiveBatch &batch, const RasterContext &raster);
@@ -362,6 +382,8 @@ private:
     uint64_t m_pendingClutKey = 0;
     // First queued primitive after the latest CLUT load; earlier samples no longer decide the cached page.
     size_t m_pendingClutReadIndex = 0;
+    // Likewise for the latest TEXFLUSH that left the batch queued.
+    size_t m_pendingCacheFlushIndex = 0;
     GSMem::PageBits m_pendingWritePages;
     GSMem::PageBits m_pendingTexturePages;
     GSMem::PageBits m_pendingFramePages;
@@ -417,14 +439,19 @@ private:
         std::vector<int32_t> clutIndex;
         std::vector<RowRange> primRows;
         size_t clutReadIndex = 0;
+        size_t cacheFlushIndex = 0;
+        // A TEXFLUSH ran after the launch.
+        bool cacheFlushed = false;
+        // What it draws and samples, for transfers to check.
+        GSMem::PageBits writePages;
+        GSMem::PageBits readPages;
         uint32_t cachedBefore = UINT32_MAX;
         std::vector<RowRange> bands;
         std::vector<uint32_t> order;
         GSMem::PageBits kept;
         std::vector<RasterTrace> traces;
         std::vector<RasterStats> bandStats;
-        std::atomic<uint32_t> next{0u};
-        std::function<void(uint32_t)> job;
+        std::function<void(uint32_t)> band;
     };
     InFlight m_inflight;
 };

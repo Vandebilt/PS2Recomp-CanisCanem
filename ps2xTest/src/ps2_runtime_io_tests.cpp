@@ -7,7 +7,9 @@
 #include "emulator/core/iop_kernel.h"
 #include "emulator/core/iop_memory.h"
 #include "emulator/imports/iop_cdvd.h"
+#include "ps2x/iop/disc_replacements.h"
 
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -314,6 +316,46 @@ void register_ps2_runtime_io_tests()
                 "Directory should exist under mcRoot");
             t.IsTrue(std::filesystem::is_directory(expected), 
                 "Created path should be a directory");
+        });
+
+        tc.Run("the clock of the console keeps the time of Japan", [](TestCase &t)
+        {
+            TestContext test;
+            constexpr uint32_t kClock = 0x00200000u;
+            const std::time_t before = std::time(nullptr);
+            setRegU32(test.ctx, 4, kClock);
+            ps2_stubs::sceCdReadClock(test.rdram.data(), &test.ctx, nullptr);
+            const std::time_t after = std::time(nullptr);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "the clock should be read");
+            const auto bcd = [&](uint32_t i) { return (test.rdram[kClock + i] >> 4) * 10 + (test.rdram[kClock + i] & 15); };
+            // seconds since 1970, from a date in Japan
+            int year = 2000 + bcd(7), month = bcd(6);
+            const int day = bcd(5), y = month <= 2 ? year - 1 : year, m = month <= 2 ? month + 9 : month - 3;
+            const int64_t days = 365ll * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468;
+            const int64_t moment = days * 86400 + bcd(3) * 3600 + bcd(2) * 60 + bcd(1) - 9 * 3600;
+            t.IsTrue(moment >= static_cast<int64_t>(before) && moment <= static_cast<int64_t>(after), "nine hours ahead of Greenwich, whatever the time zone of the host");
+        });
+
+        tc.Run("the memory cards can live in a folder of their own, wherever the game is started from", [](TestCase &t)
+        {
+            TestContext test;
+            PS2Runtime runtime;
+            const std::filesystem::path cards = test.paths.base / "saved games";
+#if defined(_WIN32)
+            _putenv_s("PS2X_MEMORY_CARDS", cards.string().c_str());
+#else
+            setenv("PS2X_MEMORY_CARDS", cards.string().c_str(), 1);
+#endif
+            PS2Runtime::configureIoPathsFromElf((test.paths.cdRoot / "SLUS_000.00").string());
+            const std::filesystem::path root = PS2Runtime::getIoPaths().mcRoot;
+#if defined(_WIN32)
+            _putenv_s("PS2X_MEMORY_CARDS", "");
+#else
+            unsetenv("PS2X_MEMORY_CARDS");
+#endif
+            t.IsTrue(root == (cards / "mc0").lexically_normal(), "the first card should be there: " + root.string());
+            PS2Runtime::configureIoPathsFromElf((test.paths.cdRoot / "SLUS_000.00").string());
+            t.IsTrue(PS2Runtime::getIoPaths().mcRoot == (test.paths.cdRoot / "mc0").lexically_normal(), "without it, next to the game as before");
         });
 
         tc.Run("mc0 file write operations", [](TestCase &t)
@@ -809,6 +851,73 @@ void register_ps2_runtime_io_tests()
             ps2_stubs::sceCdRead(test.rdram.data(), &test.ctx, &test.runtime);
             t.IsTrue(std::memcmp(test.rdram.data() + eeBuffer, payload.data(), payload.size()) == 0,
                      "sceCdRead on the EE side should still read the same file");
+        });
+
+        tc.Run("a file in a folder of replacements takes the place of that of the disc, and the first folder wins", [](TestCase &t)
+        {
+            TestContext test;
+            const std::filesystem::path directory = test.paths.cdRoot / "CONFIG", others = test.paths.base / "spanish", fixes = test.paths.base / "fixes";
+            std::filesystem::create_directories(directory);
+            std::filesystem::create_directories(others / "CONFIG");
+            std::filesystem::create_directories(fixes / "CONFIG");
+            std::ofstream(directory / "ZEBRA.IMG", std::ios::binary) << "another file";
+            std::ofstream(directory / "TEXTS.IMG", std::ios::binary) << "Hello";
+            const std::string longer = std::string(3000u, '.') + "Hola"; // it does not even have to take as many sectors
+            std::ofstream(others / "CONFIG" / "TEXTS.IMG", std::ios::binary) << longer;
+            std::ofstream(directory / "SCRIPTS.IMG", std::ios::binary) << "Wait(0)";
+            std::ofstream(fixes / "CONFIG" / "SCRIPTS.IMG", std::ios::binary) << "Wait(25)";
+            std::ofstream(fixes / "CONFIG" / "TEXTS.IMG", std::ios::binary) << "not this one";
+            struct Restore
+            {
+                ~Restore() { ps2x::iop::discReplacements().clear(); }
+            } restore;
+            ps2x::iop::discReplacements() = {others, fixes};
+
+            PS2IopHostAdapter host(test.runtime);
+            ps2x::iop::detail::IopMemory memory;
+            ps2x::iop::detail::IopKernel kernel(memory);
+            kernel.reset();
+            ps2x::iop::detail::IopCdvd drive(host, memory, kernel);
+            drive.reset();
+            const uint32_t iopBuffer = memory.allocate(4096u);
+
+            const auto both = [&](const char *path, const std::string &expected)
+            {
+                constexpr uint32_t fileAddr = GUEST_BUFFER_AREA_START + 0x1D00, pathAddr = GUEST_STRING_AREA_START + 0xC00, eeBuffer = GUEST_BUFFER_AREA_START + 0x2400;
+                writeGuestString(test.rdram.data(), pathAddr, path);
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, fileAddr);
+                setRegU32(test.ctx, 5, pathAddr);
+                ps2_stubs::sceCdSearchFile(test.rdram.data(), &test.ctx, &test.runtime);
+                t.Equals(getRegS32(&test.ctx, 2), 1, std::string("the game should find ") + path);
+                const uint32_t sector = readGuestU32(test.rdram.data(), fileAddr);
+                t.Equals(readGuestU32(test.rdram.data(), fileAddr + 4u), static_cast<uint32_t>(expected.size()), std::string("the size of ") + path);
+
+                ps2x::iop::detail::IopCpuState cpu{};
+                cpu.gpr[4] = sector;
+                cpu.gpr[5] = 2u;
+                cpu.gpr[6] = iopBuffer;
+                t.IsTrue(drive.dispatchImport(6u, cpu) && cpu.gpr[2] == 1u, "the IOP drive should read it");
+                std::string readBack(expected.size(), '\0');
+                (void)memory.readRam(iopBuffer, readBack.data(), readBack.size());
+                t.IsTrue(readBack == expected, std::string("what the IOP reads of ") + path);
+
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, sector);
+                setRegU32(test.ctx, 5, 2u);
+                setRegU32(test.ctx, 6, eeBuffer);
+                ps2_stubs::sceCdRead(test.rdram.data(), &test.ctx, &test.runtime);
+                t.IsTrue(std::memcmp(test.rdram.data() + eeBuffer, expected.data(), expected.size()) == 0, std::string("what the game reads of ") + path);
+            };
+            both("\\CONFIG\\TEXTS.IMG;1", longer);
+            both("\\CONFIG\\ZEBRA.IMG;1", "another file");
+            both("\\CONFIG\\SCRIPTS.IMG;1", "Wait(25)");
+
+            std::filesystem::path opened;
+            const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
+            t.IsTrue(test.runtime.vfs().resolveHostPath("cdrom0:\\CONFIG\\TEXTS.IMG;1", {paths.hostRoot, paths.cdRoot, paths.mcRoot}, opened) &&
+                         std::filesystem::file_size(opened) == longer.size(),
+                     "and so does one that is opened by its name");
         });
 
         tc.Run("IOP modules can bind to the RPC servers the game registered", [](TestCase &t)

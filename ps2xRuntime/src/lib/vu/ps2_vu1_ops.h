@@ -183,7 +183,6 @@ static constexpr uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg)
     return 0u;
 }
 
-
     // Sets the lanes of VF register `reg` selected by `lanes` (x in bit 3 ... w in bit 0) in a register board.
     static constexpr void addVfLanesToBoard(std::array<uint64_t, 3> &board, uint8_t reg, uint8_t lanes)
     {
@@ -251,7 +250,6 @@ static constexpr void summarizeHazards(DecodedInstructionPair &decoded)
         decoded.needsSpecialReadyCheck = true;
     }
 }
-
 
 static constexpr InstructionUsage decodeUpperUsage(uint32_t upper)
 {
@@ -769,7 +767,6 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
     return decoded;
 }
 
-
     // Common lower instructions (loads and stores, the integer ALU, simple branches and the flag reads), forced
     // inline so that a pair whose lower word is a constant folds to the one case that applies. Returns true when
     // `instr` was one of them and has been executed; execLower handles everything else.
@@ -786,11 +783,19 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
             int16_t imm = IMM11(instr);
             uint32_t addr = ((uint32_t)(int32_t)(vu.m_state.vi[is] + imm)) * 16u;
             addr &= (dataSize - 1);
-            if (addr + 16 <= dataSize)
+            if (addr + 16 <= dataSize && it != 0)
             {
-                float tmp[4];
-                std::memcpy(tmp, vuData + addr, 16);
-                vu.applyDest(vu.m_state.vf[it], tmp, dest);
+                // Writes to VF00 are dropped; the whole quadword is a plain copy.
+                if (dest == 0xF)
+                {
+                    std::memcpy(vu.m_state.vf[it], vuData + addr, 16);
+                }
+                else
+                {
+                    float tmp[4];
+                    std::memcpy(tmp, vuData + addr, 16);
+                    vu.applyDest(vu.m_state.vf[it], tmp, dest);
+                }
             }
             return true;
         }
@@ -803,7 +808,12 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
             uint32_t addr = ((uint32_t)(int32_t)(vu.m_state.vi[it] + imm)) * 16u;
             addr &= (dataSize - 1);
             if (addr + 16 <= dataSize)
-                vuStoreMasked(vuData + addr, vu.m_state.vf[is], dest);
+            {
+                if (dest == 0xF)
+                    std::memcpy(vuData + addr, vu.m_state.vf[is], 16);
+                else
+                    vuStoreMasked(vuData + addr, vu.m_state.vf[is], dest);
+            }
             return true;
         }
         case 0x08: // IADDIU
@@ -1037,26 +1047,37 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
                 {
                 case 0x30: // MOVE
                 {
-                    float tmp[4];
-                    std::memcpy(tmp, vu.m_state.vf[vfS], 16);
-                    vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
+                    if (vfT != 0)
+                    {
+                        float tmp[4];
+                        std::memcpy(tmp, vu.m_state.vf[vfS], 16);
+                        vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
+                    }
                     return true;
                 }
                 case 0x31: // MR32 (rotate right by 32 bits = shift xyzw -> yzwx)
                 {
                     float tmp[4] = {vu.m_state.vf[vfS][1], vu.m_state.vf[vfS][2], vu.m_state.vf[vfS][3], vu.m_state.vf[vfS][0]};
-                    vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
+                    if (vfT != 0)
+                        vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
                     return true;
                 }
                 case 0x34: // LQI (Load Quadword, post-increment)
                 {
                     uint32_t addr = ((uint32_t)(uint16_t)vu.m_state.vi[viS]) * 16u;
                     addr &= (dataSize - 1);
-                    if (addr + 16 <= dataSize)
+                    if (addr + 16 <= dataSize && vfT != 0)
                     {
-                        float tmp[4];
-                        std::memcpy(tmp, vuData + addr, 16);
-                        vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
+                        if (dest == 0xF)
+                        {
+                            std::memcpy(vu.m_state.vf[vfT], vuData + addr, 16);
+                        }
+                        else
+                        {
+                            float tmp[4];
+                            std::memcpy(tmp, vuData + addr, 16);
+                            vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
+                        }
                     }
                     if (viS != 0)
                         vu.m_state.vi[viS] = (int16_t)(vu.m_state.vi[viS] + 1);
@@ -1067,7 +1088,12 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
                     uint32_t addr = ((uint32_t)(uint16_t)vu.m_state.vi[viT]) * 16u;
                     addr &= (dataSize - 1);
                     if (addr + 16 <= dataSize)
-                        vuStoreMasked(vuData + addr, vu.m_state.vf[vfS], dest);
+                    {
+                        if (dest == 0xF)
+                            std::memcpy(vuData + addr, vu.m_state.vf[vfS], 16);
+                        else
+                            vuStoreMasked(vuData + addr, vu.m_state.vf[vfS], dest);
+                    }
                     if (viT != 0)
                         vu.m_state.vi[viT] = (int16_t)(vu.m_state.vi[viT] + 1);
                     return true;
@@ -1078,11 +1104,18 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
                         vu.m_state.vi[viS] = (int16_t)(vu.m_state.vi[viS] - 1);
                     uint32_t addr = ((uint32_t)(uint16_t)vu.m_state.vi[viS]) * 16u;
                     addr &= (dataSize - 1);
-                    if (addr + 16 <= dataSize)
+                    if (addr + 16 <= dataSize && vfT != 0)
                     {
-                        float tmp[4];
-                        std::memcpy(tmp, vuData + addr, 16);
-                        vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
+                        if (dest == 0xF)
+                        {
+                            std::memcpy(vu.m_state.vf[vfT], vuData + addr, 16);
+                        }
+                        else
+                        {
+                            float tmp[4];
+                            std::memcpy(tmp, vuData + addr, 16);
+                            vu.applyDest(vu.m_state.vf[vfT], tmp, dest);
+                        }
                     }
                     return true;
                 }
@@ -1093,7 +1126,12 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
                     uint32_t addr = ((uint32_t)(uint16_t)vu.m_state.vi[viT]) * 16u;
                     addr &= (dataSize - 1);
                     if (addr + 16 <= dataSize)
-                        vuStoreMasked(vuData + addr, vu.m_state.vf[vfS], dest);
+                    {
+                        if (dest == 0xF)
+                            std::memcpy(vuData + addr, vu.m_state.vf[vfS], 16);
+                        else
+                            vuStoreMasked(vuData + addr, vu.m_state.vf[vfS], dest);
+                    }
                     return true;
                 }
                 default:
@@ -1114,36 +1152,29 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
         Issued,       // the pair issued; the next one may follow
         ProgramEnded, // the pair issued and ended the program
         NotIssued,    // the pair cannot issue before endCycle (nothing changed but the cycle counter)
-        Stopped,      // a reserved encoding stopped the run
-        Boundary      // generated code only: the pair issued but the chain of pairs of the block ends here
+        Stopped       // a reserved encoding stopped the run
     };
 
-    static constexpr uint32_t kProgramCodeSize = 0x4000u; // VU1 micro memory, the size generated programs are made for
+    static constexpr uint32_t kProgramCodeSize = 0x4000u; // VU1 micro memory, the size translated programs are made for
     static constexpr uint32_t kProgramDataSize = 0x4000u; // VU1 data memory
 
-    // What a generated block needs besides the interpreter: the VU data memory of the run, the GS / memory sinks and
-    // the cycle at which the run has to hand back to the dispatcher.
-    struct BlockCtx
-    {
-        uint8_t *vuData;
-        GS *gs;
-        PS2Memory *memory;
-        uint64_t endCycle;
-    };
+    struct Program; // run-time side of the generated programs (ps2_vu1_program.h)
 
-    template <bool kSpecialized>
-    static PS2X_VU1_FORCEINLINE bool lowerHotDispatch(VU1Interpreter &vu, uint32_t instr, uint8_t *vuData, uint32_t dataSize)
+    // VF0 is a constant (0, 0, 0, 1). The instructions write it like any other register, so it is put back after each half.
+    static PS2X_VU1_FORCEINLINE void restoreVf0(VU1Interpreter &vu)
     {
-        if constexpr (kSpecialized)
-            return lowerHot(vu, instr, vuData, dataSize);
-        else
-            return vu.execLowerHot(instr, vuData, dataSize);
+#ifdef PS2X_VU1_HAS_SSE2
+        _mm_storeu_ps(vu.m_state.vf[0], _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f));
+#else
+        vu.m_state.vf[0][0] = 0.0f;
+        vu.m_state.vf[0][1] = 0.0f;
+        vu.m_state.vf[0][2] = 0.0f;
+        vu.m_state.vf[0][3] = 1.0f;
+#endif
     }
 
-    // One iteration of the pair loop, shared by the interpreter (kSpecialized false, `decoded` read from the decode
-    // cache) and by generated programs (kSpecialized true, `decoded` a constexpr object the compiler folds). Issues
-    // the pair at vu.m_state.pc, advances the PC and the cycle counter.
-    template <bool kPipelined, bool kSpecialized>
+    // One iteration of the pair loop: issues the pair at vu.m_state.pc, advances the PC and the cycle counter.
+    template <bool kPipelined>
     static PS2X_VU1_FORCEINLINE PairStatus issue(VU1Interpreter &vu, const DecodedInstructionPair &decoded, uint8_t *vuData,
                                                  uint32_t dataSize, uint32_t codeSize, GS &gs, PS2Memory *memory,
                                                  uint64_t endCycle, uint64_t pipelinedWindowStart)
@@ -1247,7 +1278,8 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
                 std::memcpy(upperVf, vu.m_state.vf[shadowReg], sizeof(upperVf));
                 std::memcpy(vu.m_state.vf[shadowReg], oldVf, sizeof(oldVf));
             }
-            if (!decoded.lowerNop && !lowerHotDispatch<kSpecialized>(vu, decoded.lower, vuData, dataSize))
+            restoreVf0(vu); // the upper half may have it as its destination, to keep only the flags
+            if (!decoded.lowerNop && !vu.execLowerHot(decoded.lower, vuData, dataSize))
                 vu.execLower(decoded.lower, vuData, dataSize, gs, memory, decoded.upper);
             if (shadowReg != 0u)
                 std::memcpy(vu.m_state.vf[shadowReg], upperVf, sizeof(upperVf));
@@ -1322,14 +1354,7 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
         if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
             vu.recordViWriteForBranch(writtenVi, oldVi);
 
-#ifdef PS2X_VU1_HAS_SSE2
-        _mm_storeu_ps(vu.m_state.vf[0], _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f));
-#else
-        vu.m_state.vf[0][0] = 0.0f;
-        vu.m_state.vf[0][1] = 0.0f;
-        vu.m_state.vf[0][2] = 0.0f;
-        vu.m_state.vf[0][3] = 1.0f;
-#endif
+        restoreVf0(vu);
         vu.m_state.vi[0] = 0;
 
         uint32_t nextPc = vu.m_state.pc + 8u;
@@ -1423,13 +1448,14 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
         case FmacOp::Mul:
             res = _mm_mul_ps(vsv, bv);
             break;
+        // ACC only ever receives FMAC results, which are already normalised, so it needs no normalising on the way out.
         case FmacOp::Madd:
-            accv = vuNormalizeFour(_mm_loadu_ps(accRaw));
+            accv = _mm_loadu_ps(accRaw);
             product = _mm_mul_ps(vsv, bv);
             res = _mm_add_ps(accv, product);
             break;
         default:
-            accv = vuNormalizeFour(_mm_loadu_ps(accRaw));
+            accv = _mm_loadu_ps(accRaw);
             product = _mm_mul_ps(vsv, bv);
             res = _mm_sub_ps(accv, product);
             break;
@@ -1529,6 +1555,8 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
         decoded.fmacDest = DEST(instr);
     }
 
+    // The operands are normalised the way the VU reads them: a zero exponent is a signed zero and an all-ones exponent
+    // the signed largest finite value (the host would otherwise multiply a denormal operand into a normal product).
     static PS2X_VU1_FORCEINLINE __m128 fmacLeft(const VU1Interpreter &vu, const VU1Interpreter::DecodedInstructionPair &decoded)
     {
         return vuNormalizeFour(_mm_loadu_ps(vu.m_state.vf[decoded.fmacFs]));
@@ -1560,97 +1588,42 @@ static constexpr DecodedInstructionPair decodePair(uint32_t lower, uint32_t uppe
             vu.execUpper(decoded.upper);
     }
 
-    // ------------------------------------------------------------------ generated programs (tools/vu1gen.py)
-    // The decoded form of a pair of constant words, evaluated by the compiler.
-    template <uint32_t Upper, uint32_t Lower>
-    struct PairConst
+#endif
+};
+
+// A microprogram translated ahead of time (tools/vu1gen.py). It is recognised by the code it was made from, wherever that
+// code is reached from its entry points: what else the micro memory holds (usually the tail of a longer program uploaded
+// before) does not matter.
+struct VU1TranslatedProgram
+{
+    struct Range
     {
-        static constexpr DecodedInstructionPair value = decodePair(Lower, Upper, false);
+        uint16_t begin, end; // micro memory addresses
     };
+    using Function = bool (*)(VU1Interpreter &vu, uint8_t *vuData, uint32_t cycleLimit);
 
-    // The pair at micro address Pc, issued exactly as the interpreter loop would. Returns Issued while the chain of
-    // pairs of the block may go on with the pair at Pc + 8; anything else ends the block (see runCompiled).
-    template <uint32_t Pc, uint32_t Upper, uint32_t Lower>
-    static PS2X_VU1_FORCEINLINE PairStatus pair(VU1Interpreter &vu, const BlockCtx &c)
-    {
-        // The dispatcher (first pair) and the epilogue below (the others) guarantee it; storing the constant lets the
-        // compiler fold everything that derives from the PC (branch targets, the next PC).
-        vu.m_state.pc = Pc;
-        const PairStatus status = issue<false, true>(vu, PairConst<Upper, Lower>::value, c.vuData, kProgramDataSize,
-                                                     kProgramCodeSize, *c.gs, c.memory, c.endCycle, c.endCycle);
-        if (status != PairStatus::Issued)
-            return status;
-        // The loop conditions of the interpreter, plus "the next pair is the one that follows in the block".
-        if (vu.m_cycle >= c.endCycle || vu.m_stopRequested || vu.m_state.pc != Pc + 8u)
-            return PairStatus::Boundary;
-        return PairStatus::Issued;
-    }
-
-#include "ps2_vu1_fast.inc"
-
-    // Runs a program whose code is `program` (same micro memory): the non-pipelined phase of VU1Interpreter::run.
-    static bool runCompiled(VU1Interpreter &vu, const struct VU1CompiledProgram &program, const uint8_t *vuCode, uint32_t codeSize,
-                            uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint64_t endCycle,
-                            uint64_t pipelinedWindowStart);
-#endif
-};
-
-// A microprogram translated ahead of time: one function per block leader (micro address / 8); nullptr elsewhere.
-struct VU1CompiledProgram
-{
-    using BlockFn = VU1FmacOps::PairStatus (*)(VU1Interpreter &, const VU1FmacOps::BlockCtx &);
-    static constexpr uint32_t kBlockCount = VU1FmacOps::kProgramCodeSize / 8u;
-    uint64_t codeHash; // vu1CodeHash of the 16 KB micro memory image the program was generated from
     const char *name;
-    BlockFn blocks[kBlockCount];
+    const Range *code;
+    uint32_t codeRanges;
+    uint64_t codeHash;       // vu1CodeHash over `code`
+    const uint16_t *entries; // addresses the program can start at
+    uint32_t entryCount;
+    uint32_t reach;          // most cycles between two looks at the cycle limit
+    Function run;
 };
 
-void vu1RegisterCompiledProgram(const VU1CompiledProgram *program);
-uint64_t vu1CodeHash(const uint8_t *code, uint32_t size);
-
-#if defined(PS2X_VU1_FAST_FMAC)
-inline bool VU1FmacOps::runCompiled(VU1Interpreter &vu, const VU1CompiledProgram &program, const uint8_t *vuCode,
-                                    uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory,
-                                    uint64_t endCycle, uint64_t pipelinedWindowStart)
+// Runs of VU1 by how they were executed.
+struct VU1TranslatedCounters
 {
-    const BlockCtx ctx{vuData, &gs, memory, endCycle};
-    while (vu.m_cycle < endCycle && !vu.m_stopRequested)
-    {
-        const uint32_t pc = vu.m_state.pc;
-        if (pc + 8u > codeSize)
-            break;
-        const VU1CompiledProgram::BlockFn block = (pc & 7u) == 0u ? program.blocks[pc >> 3] : nullptr;
-        if (block != nullptr)
-        {
-            const PairStatus status = block(vu, ctx);
-            if (status == PairStatus::ProgramEnded)
-                return true;
-            if (status == PairStatus::NotIssued || status == PairStatus::Stopped)
-                return false;
-            continue;
-        }
+    uint64_t whole = 0u;   // by a translated program, to the end
+    uint64_t left = 0u;    // by a translated program that handed over to the interpreter halfway
+    uint64_t refused = 0u; // interpreted: there is a translation, but it cannot start from that state
+    uint64_t missing = 0u; // interpreted: no translation
+};
 
-        // Not the start of a generated block (a resume point, an entry the capture never used, a computed jump):
-        // interpret pairs until the PC reaches one.
-        for (;;)
-        {
-            const DecodedInstructionPair &decoded =
-                vu.getDecodedInstructionPairForPc(vuCode, codeSize, memory, vu.m_state.pc);
-            const PairStatus status = issue<false, false>(vu, decoded, vuData, dataSize, codeSize, gs, memory, endCycle,
-                                                          pipelinedWindowStart);
-            if (status == PairStatus::ProgramEnded)
-                return true;
-            if (status != PairStatus::Issued)
-                return false;
-            const uint32_t next = vu.m_state.pc;
-            if (vu.m_cycle >= endCycle || vu.m_stopRequested || next + 8u > codeSize ||
-                ((next & 7u) == 0u && program.blocks[next >> 3] != nullptr))
-                break;
-        }
-    }
-    return false;
-}
-#endif
+void vu1RegisterTranslatedProgram(const VU1TranslatedProgram &program);
+const VU1TranslatedCounters &vu1TranslatedCounters();
+uint64_t vu1CodeHash(const uint8_t *code, const VU1TranslatedProgram::Range *ranges, uint32_t count);
 
 // The member the interpreter loop calls: not forced inline, so the loop keeps calling one function for the lower half.
 inline bool VU1Interpreter::execLowerHot(uint32_t instr, uint8_t *vuData, uint32_t dataSize)

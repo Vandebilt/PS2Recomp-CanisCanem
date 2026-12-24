@@ -14,14 +14,16 @@
 // While PATH3 is masked its data waits in PS2Memory::m_path3MaskedFifo. The GIF only honours the mask at a packet
 // boundary: a PATH3 packet that has started always runs to its EOP, and the mask merely holds back the packet after
 // it. The queue is therefore kept per GIF packet instead of per DMA transfer, which lets an engine pace one big DMA
-// chain (Bully streams a whole frame of texture uploads that way) by opening one unmask window per packet.
+// chain (Bully streams a whole frame of texture uploads that way) by opening one unmask window per packet. The packets are
+// kept last to first, so that taking one does not move the hundreds behind it.
 namespace ps2_path3
 {
-    // Appends the GIF packets found in `data` (GIFtags up to and including the one with EOP set) to `queue`, one
+    // Adds the GIF packets found in `data` (GIFtags up to and including the one with EOP set) to `queue`, one
     // entry per packet. A tail without EOP, or one whose payload is cut off by the end of the buffer, becomes a final
     // entry so no byte is ever dropped or reordered.
     inline void queuePackets(std::vector<std::vector<uint8_t>> &queue, const uint8_t *data, uint32_t sizeBytes)
     {
+        std::vector<std::vector<uint8_t>> packets;
         uint64_t packetStart = 0u;
         uint64_t pos = 0u;
         while (pos + 16u <= sizeBytes)
@@ -48,38 +50,32 @@ namespace ps2_path3
             pos = tagEnd;
             if ((tagLo & 0x8000u) != 0u) // EOP: the packet ends here
             {
-                queue.emplace_back(data + packetStart, data + pos);
+                packets.emplace_back(data + packetStart, data + pos);
                 packetStart = pos;
             }
         }
 
         if (packetStart < sizeBytes)
-            queue.emplace_back(data + packetStart, data + sizeBytes);
+            packets.emplace_back(data + packetStart, data + sizeBytes);
+        queue.insert(queue.begin(), std::make_move_iterator(packets.rbegin()), std::make_move_iterator(packets.rend()));
     }
 
     // Hands the oldest `count` queued PATH3 packets to the GIF in order. The caller decides whether PATH3 may run.
     inline void releasePackets(PS2Memory &mem, size_t count, bool drainImmediately)
     {
         auto &queue = mem.m_path3MaskedFifo;
-        count = std::min(count, queue.size());
-        if (count == 0u)
-            return;
-
-        const auto last = queue.begin() + static_cast<std::ptrdiff_t>(count);
-        std::vector<std::vector<uint8_t>> released(std::make_move_iterator(queue.begin()), std::make_move_iterator(last));
-        queue.erase(queue.begin(), last);
-
-        for (const auto &packet : released)
+        for (count = std::min(count, queue.size()); count != 0u && !queue.empty(); --count)
         {
+            const std::vector<uint8_t> packet = std::move(queue.back());
+            queue.pop_back();
             if (packet.size() < 16u)
                 continue;
-            if (mem.m_gifArbiter)
+            if (mem.m_gifArbiter && drainImmediately)
+                mem.m_gifArbiter->process(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()));
+            else if (mem.m_gifArbiter)
                 mem.m_gifArbiter->submit(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
             else if (mem.m_gifPacketCallback)
                 mem.m_gifPacketCallback(packet.data(), static_cast<uint32_t>(packet.size()));
         }
-
-        if (mem.m_gifArbiter && drainImmediately)
-            mem.m_gifArbiter->drain();
     }
 }

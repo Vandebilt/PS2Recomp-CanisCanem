@@ -1,4 +1,8 @@
 #include "ps2_runtime.h"
+#include "runtime/ee_fast_registry.h"
+#include "runtime/ps2_host_options.h"
+#include "ps2x/iop/disc_replacements.h"
+#include "runtime/ps2_keyboard_mouse.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -6,6 +10,9 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_gpu_renderer.h"
+#include "runtime/ps2_gfx_thread.h"
+#include "runtime/ps2_frame_rate.h"
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "LargeStackThread.h"
@@ -16,6 +23,11 @@
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
+#include "ps2_thread_turns.h"
+#include "runtime/ps2_scene_camera.h"
+#include "ps2_host_screen.h"
+#include "ps2_shared_pictures.h"
+#include "ps2_ee_check.h"
 #include "ps2x/iop/iop_subsystem.h"
 
 #include <iostream>
@@ -53,6 +65,14 @@ extern std::atomic<bool> g_ps2WideCapable; // set by EeScheduler.cpp when the Bu
 static constexpr int HOST_WINDOW_WIDTH = 960;
 static constexpr int HOST_WINDOW_HEIGHT = 544;
 #else
+namespace ps2_host
+{
+    std::atomic<int32_t> vblanksPerPicture{1};
+    std::atomic<bool> realTimeClock{false};
+    std::atomic<int64_t> movieSeen{INT64_MIN / 2};
+    std::atomic<bool> farBlur{true};
+}
+
 static constexpr int HOST_WINDOW_WIDTH = 1920;
 static constexpr int HOST_WINDOW_HEIGHT = 1080;
 #endif
@@ -386,6 +406,24 @@ namespace
     }
 }
 
+void ps2_host::pictureDone(PS2Runtime &runtime)
+{
+    const GSRegisters &gs = runtime.memory().gs();
+    sceneCameras().drawn(readBullyCamera(runtime.memory().getRDRAM()),
+                         static_cast<uint32_t>(gs.dispfb1 & 0x1FFu) | (static_cast<uint32_t>(gs.dispfb2 & 0x1FFu) << 16u));
+}
+
+// Whether the game shows its pause menu. Only known for Bully: its CTimer keeps a byte that says that the player paused it.
+static bool GamePaused(const uint8_t *ram)
+{
+    constexpr uint32_t kBullyUserPause = 0x5E57C0u;
+    return ram != nullptr && g_ps2WideCapable.load(std::memory_order_relaxed) && ram[kBullyUserPause] == 1u;
+}
+
+// What the window shows when the picture stays on the GPU; without a texture, the one that UploadFrame fills.
+static ps2_host::SharedPictures g_sharedPictures;
+static Texture2D g_sharedPicture{};
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -448,21 +486,35 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }
         }
     }
-    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+    // A picture that stays on the graphics card is taken as soon as it is ready; the others, once per vertical blank.
+    // Latching needs a turn with the renderer, which is busy most of the time: while its pictures keep coming it is left alone.
+    const bool coming = g_sharedPicture.id != 0u && g_sharedPictures.sinceNew() < 0.05;
+    const bool needsLatch = !coming && (!s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick || g_sharedPicture.id != 0u);
     if (needsLatch)
     {
         rt->gs().latchHostPresentationFrame();
         s_lastPresentationTick = currentTick;
         s_hasLatchedInitialFrame = true;
     }
-    else if (s_hasUploadedFrame)
+    else if (!coming && s_hasUploadedFrame)
     {
         outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
         outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
         return;
     }
+    if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(rt->gs()); gpu != nullptr)
+    {
+        const Texture2D *picture = g_sharedPictures.update(*gpu);
+        g_sharedPicture = picture != nullptr ? *picture : Texture2D{};
+        if (picture != nullptr)
+        {
+            outWidth = s_lastWidth = static_cast<uint32_t>(picture->width);
+            outHeight = s_lastHeight = static_cast<uint32_t>(picture->height);
+            s_hasUploadedFrame = true;
+            return;
+        }
+    }
 
-    s_scratch.clear();
     uint32_t width = 0u;
     uint32_t height = 0u;
     uint32_t displayFbp = 0u;
@@ -475,7 +527,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &sourceFbp,
                                                    &usedPreferredDisplaySource))
     {
-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+        Image blank = GenImageColor(tex.width, tex.height, MAGENTA);
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
         outWidth = FB_WIDTH;
@@ -538,13 +590,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
-    std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
-    if (!s_scratch.empty() && width != 0u && height != 0u)
+    // The GPU renderer can present pictures larger than the PS2's: the texture follows their size, and is then
+    // filtered, since such a picture is rarely shown at a whole multiple of its size.
+    const int wantedWidth = std::max(FB_WIDTH, static_cast<int>(width));
+    const int wantedHeight = std::max(FB_HEIGHT, static_cast<int>(height));
+    if (wantedWidth != tex.width || wantedHeight != tex.height)
     {
-        const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
-        const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
+        Image resized = GenImageColor(wantedWidth, wantedHeight, BLANK);
+        UnloadTexture(tex);
+        tex = LoadTextureFromImage(resized);
+        UnloadImage(resized);
+        SetTextureFilter(tex, wantedWidth > FB_WIDTH || wantedHeight > FB_HEIGHT ? TEXTURE_FILTER_BILINEAR
+                                                                                 : TEXTURE_FILTER_POINT);
+    }
+    const uint32_t textureWidth = static_cast<uint32_t>(tex.width);
+    const uint32_t textureHeight = static_cast<uint32_t>(tex.height);
+
+    // A picture of the size of the texture goes straight to it: at 2560x1792 every copy of its 18 MB counts.
+    const bool direct = width == textureWidth && height == textureHeight &&
+                        s_scratch.size() == static_cast<size_t>(textureWidth) * textureHeight * 4u;
+    const std::vector<uint8_t> &upload = direct ? s_scratch : s_uploadBuffer;
+    if (!direct)
+        s_uploadBuffer.assign(static_cast<size_t>(textureWidth) * textureHeight * 4u, 0u);
+    if (!direct && !s_scratch.empty() && width != 0u && height != 0u)
+    {
+        const uint32_t copyWidth = std::min(width, textureWidth);
+        const uint32_t copyHeight = std::min(height, textureHeight);
         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
-        const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
+        const size_t dstRowBytes = static_cast<size_t>(textureWidth) * 4u;
         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
         for (uint32_t y = 0; y < copyHeight; ++y)
         {
@@ -559,7 +632,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         }
     }
 
-    UpdateTexture(tex, s_uploadBuffer.data());
+    UpdateTexture(tex, upload.data());
     outWidth = width;
     outHeight = height;
     s_hasUploadedFrame = true;
@@ -617,6 +690,8 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        ps2gfx::stop();
+        ps2gfx::setDeferPredicate(nullptr);
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -763,40 +838,58 @@ bool PS2Runtime::syncCoreSubsystems()
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
+                                     // On the graphics thread there is no EE context to read or update: kicks are
+                                     // only deferred while the EE has VU1 debug breaks disabled.
+                                     R5900Context *cpuContext = nullptr;
+                                     if (!ps2gfx::onWorker())
                                      {
-                                         cpuContext = &m_cpuContext;
+                                         cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                         if (!cpuContext)
+                                         {
+                                             cpuContext = &m_cpuContext;
+                                         }
                                      }
                                      m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+                                         cpuContext && (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                         cpuContext && (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     if (cpuContext)
+                                     {
+                                         cpuContext->vu0_vpu_stat =
+                                             (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                             (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                             (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+                                     } });
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
+                                     // On the graphics thread there is no EE context to read or update: kicks are
+                                     // only deferred while the EE has VU1 debug breaks disabled.
+                                     R5900Context *cpuContext = nullptr;
+                                     if (!ps2gfx::onWorker())
                                      {
-                                         cpuContext = &m_cpuContext;
+                                         cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                         if (!cpuContext)
+                                         {
+                                             cpuContext = &m_cpuContext;
+                                         }
                                      }
                                      m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+                                         cpuContext && (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                         cpuContext && (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     if (cpuContext)
+                                     {
+                                         cpuContext->vu0_vpu_stat =
+                                             (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                             (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                             (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+                                     } });
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
@@ -826,12 +919,18 @@ bool PS2Runtime::initialize(const char *title)
 #else
         // ALWAYS_RUN: raylib otherwise parks PollInputEvents in glfwWaitEvents while the window is minimized, which
         // freezes this host loop (logging, presentation and the orderly shutdown) until the window is restored.
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_ALWAYS_RUN);
+        // PS2X_HIDDEN_WINDOW=1 (scripted runs): the window is created but never shown, so nothing pops up or takes the
+        // focus while someone uses the PC. Everything else, presentation included, runs as usual.
+        const unsigned int hiddenFlag = std::getenv("PS2X_HIDDEN_WINDOW") != nullptr ? FLAG_WINDOW_HIDDEN : 0u;
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_ALWAYS_RUN | hiddenFlag);
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        SetExitKey(KEY_NULL); // Escape is the pause button
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+        ps2_host::HostScreen::instance().start();
+        const char *realTime = std::getenv("PS2X_REALTIME");
+        ps2_host::realTimeClock.store(!(realTime != nullptr && realTime[0] == '0'), std::memory_order_relaxed);
 #endif
-        SetTargetFPS(60);
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);
@@ -1135,6 +1234,11 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
     {
         normalized.cdRoot = normalized.elfDirectory;
     }
+    // PS2X_MEMORY_CARDS=<folder>: the memory cards stay there (mc0, mc1), wherever the game is started from.
+    if (const char *cards = std::getenv("PS2X_MEMORY_CARDS"); cards != nullptr && cards[0] != '\0')
+    {
+        normalized.mcRoot = normalizeAbsolutePath(std::filesystem::path(cards) / "mc0");
+    }
     if (normalized.mcRoot.empty())
     {
         normalized.mcRoot = normalized.elfDirectory / "mc0";
@@ -1182,6 +1286,16 @@ namespace
     }
 }
 
+namespace
+{
+    // Functions without a twin that can be called again as part of a check.
+    std::unordered_set<uint32_t> &eePlainFunctions()
+    {
+        static std::unordered_set<uint32_t> addresses;
+        return addresses;
+    }
+}
+
 bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 {
     uint32_t slot = 0u;
@@ -1195,7 +1309,105 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     g_ps2RecompiledFunctionTable[slot] = func;
+    eePlainFunctions().erase(address);
     return true;
+}
+
+namespace
+{
+    std::vector<std::pair<const EeFastFunction *, uint32_t>> &eeFastFunctions()
+    {
+        static std::vector<std::pair<const EeFastFunction *, uint32_t>> lists;
+        return lists;
+    }
+
+    // PS2X_EE_CHECK: see ps2_ee_check.h.
+    std::unique_ptr<ee_check::Checker> &eeChecker()
+    {
+        static std::unique_ptr<ee_check::Checker> checker;
+        return checker;
+    }
+
+    void runChecked(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        eeChecker()->call(rdram, ctx, runtime);
+    }
+
+    // A call that is being made twice may not reach the hardware. The memory has several addresses (uncached, for instance).
+    void noteCheckedAccess(uint32_t vaddr)
+    {
+        if (ee_check::g_checking && (vaddr & 0xFFFFC000u) != 0x70000000u && (vaddr & 0x1FFFFFFFu) >= PS2_RAM_SIZE)
+            ee_check::g_unsafe = true;
+    }
+
+    // Puts the fast twins in the function table. They call each other directly, so it is all of them or none: a function
+    // that something else replaced before (a stub, a game override) has to stay in the way of every call.
+    void installEeFastFunctions()
+    {
+        const char *setting = std::getenv("PS2X_EE_FAST");
+        if (eeFastFunctions().empty() || (setting != nullptr && setting[0] == '0'))
+            return;
+        // PS2X_EE_FAST_RANGE=from-to (hexadecimal) only takes the twins of that stretch of code, to find one that is wrong.
+        uint32_t from = 0u, to = 0xFFFFFFFFu;
+        if (const char *range = std::getenv("PS2X_EE_FAST_RANGE"))
+            std::sscanf(range, "%x-%x", &from, &to);
+        uint32_t installed = 0u;
+        for (const bool install : {false, true})
+        {
+            for (const auto &[functions, count] : eeFastFunctions())
+            {
+                for (uint32_t i = 0u; i < count; ++i)
+                {
+                    uint32_t slot = 0u;
+                    if (!generatedFunctionTableSlot(functions[i].address, slot) ||
+                        (!install && g_ps2RecompiledFunctionTable[slot] != functions[i].original))
+                    {
+                        std::cerr << "[ee-fast] the function at 0x" << std::hex << functions[i].address << std::dec
+                                  << " is not the one its twin was made from; no twins are used" << std::endl;
+                        return;
+                    }
+                    if (install && functions[i].address >= from && functions[i].address <= to)
+                    {
+                        g_ps2RecompiledFunctionTable[slot] = functions[i].twin;
+                        ++installed;
+                    }
+                }
+            }
+        }
+        if (const char *checks = std::getenv("PS2X_EE_CHECK"))
+        {
+            ee_check::Settings settings;
+            settings.first = static_cast<uint32_t>(std::atoi(checks));
+            if (const char *share = std::getenv("PS2X_EE_CHECK_SHARE")) // of the time, in percent
+                settings.share = std::atof(share) / 100.0;
+            if (const char *start = std::getenv("PS2X_EE_CHECK_FROM")) // vertical blank
+                settings.from = std::strtoull(start, nullptr, 10);
+            if (const char *list = std::getenv("PS2X_EE_CHECK_LIST"))
+                settings.list = list;
+            eeChecker() = std::make_unique<ee_check::Checker>(settings);
+            for (const auto &[functions, count] : eeFastFunctions())
+            {
+                for (uint32_t i = 0u; i < count; ++i)
+                {
+                    uint32_t slot = 0u;
+                    if (generatedFunctionTableSlot(functions[i].address, slot) && functions[i].address >= from && functions[i].address <= to)
+                    {
+                        g_ps2RecompiledFunctionTable[slot] = &runChecked;
+                        eeChecker()->add(functions[i]);
+                    }
+                }
+            }
+        }
+        std::cerr << "[ee-fast] " << installed << " functions have a fast twin" << std::endl;
+    }
+}
+
+void eeRegisterFastFunctions(const EeFastFunction *functions, uint32_t count, const uint32_t *plain, uint32_t plainCount)
+{
+    eeFastFunctions().emplace_back(functions, count);
+    eePlainFunctions().insert(plain, plain + plainCount);
+    for (uint32_t i = 0u; i < count; ++i)
+        eeMarkTwinStart(functions[i].address);
 }
 
 bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
@@ -1448,7 +1660,6 @@ namespace
     // scheduler must resume from. For a call deferred before the callee started (self recursion,
     // an indirect call to the same address) or a loop whose head is the function entry, that
     // address is the callee's own entry, so $pc alone cannot tell "returned" from "unwound".
-    thread_local uint64_t t_guestUnwindRequests = 0u;
 
     // The guest syscall stubs are `addiu $v1, $zero, n; syscall; jr $ra; nop`. True when the word at pcAfterSyscall is that
     // `jr $ra` and the delay slot is a nop, so the stub does nothing but return once the kernel call is over.
@@ -1479,10 +1690,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // Every inter-function transfer is also a deterministic EE safe point.
     // Backward edges inside generated functions use eeCheckpointDue(), while
     // this charge bounds straight-line call chains that have no local loop.
-    if (m_eeScheduler && !m_eeScheduler->tryQuickCheckpoint(EeScheduler::kGuestDispatchCycles) &&
-        m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
+    if (uint32_t cycles = ps2_host::eeCharge(EeScheduler::kGuestDispatchCycles);
+        m_eeScheduler && !ee_check::putOff(cycles) && !m_eeScheduler->tryQuickCheckpoint(cycles) && m_eeScheduler->checkpointDue(cycles))
     {
-        ++t_guestUnwindRequests;
+        ++ee_switch::t_unwindRequests;
         return false;
     }
 
@@ -1527,10 +1738,14 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    if (ee_check::g_checking && targetFn != &runChecked && eePlainFunctions().count(targetPc) == 0u)
+        ee_check::g_unsafe = true; // a host function, or one with something of the host in it
+
     pushDispatchPc(targetPc);
-    const uint32_t entryPc = ctx->pc;
-    const uint64_t unwindRequestsBefore = t_guestUnwindRequests;
+    const uint32_t entryPc = ctx->pc, entryStack = getRegU32(ctx, 29);
+    const uint64_t unwindRequestsBefore = ee_switch::t_unwindRequests;
     targetFn(rdram, ctx, this);
+    const bool tailLeft = eeTailLeft();
 
     if (ee_switch::t_deferred)
     {
@@ -1538,7 +1753,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         // $pc is the stub's return address, the point the thread resumes at: unwind the calling frames with returns,
         // as a checkpoint does, and leave it to the scheduler to run the next thread.
         ee_switch::t_deferred = false;
-        ++t_guestUnwindRequests;
+        ++ee_switch::t_unwindRequests;
         return false;
     }
 
@@ -1551,13 +1766,15 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // treat it as returned. A callee that a checkpoint unwound has not returned even when $pc equals
     // its own entry; the scheduler must resume it there, with the frame it already built, instead of
     // the caller continuing past a call that never finished.
-    const bool calleeUnwound = t_guestUnwindRequests != unwindRequestsBefore;
+    const bool calleeUnwound = ee_switch::t_unwindRequests != unwindRequestsBefore;
     if (ctx->pc == entryPc && !calleeUnwound)
     {
         ctx->pc = fallthroughPc;
     }
 
-    return ctx->pc == fallthroughPc;
+    // When functions call each other in circles, it may be an inner one that is at the very address this call comes back to: one
+    // that was unwound there, or the inner call of a function whose calls to itself the recompiler wrote as jumps. The stack tells.
+    return ctx->pc == fallthroughPc && !calleeUnwound && !tailLeft && getRegU32(ctx, 29) == entryStack;
 }
 
 void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
@@ -1608,6 +1825,7 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx)
 
 void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encodedSyscallId)
 {
+    ee_check::g_unsafe = true;
     if (ctx->in_delay_slot)
     {
         throw std::runtime_error("Attempted to execute a syscall inside a branch delay slot! "
@@ -2183,6 +2401,7 @@ void PS2Runtime::excludeAsyncCallbackStackRange(uint32_t base, uint32_t end)
 
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    noteCheckedAccess(vaddr);
     try
     {
         return m_memory.read8(vaddr);
@@ -2196,6 +2415,7 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    noteCheckedAccess(vaddr);
     try
     {
         return m_memory.read16(vaddr);
@@ -2209,6 +2429,7 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    noteCheckedAccess(vaddr);
     try
     {
         return m_memory.read32(vaddr);
@@ -2222,6 +2443,7 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    noteCheckedAccess(vaddr);
     try
     {
         return m_memory.read64(vaddr);
@@ -2235,6 +2457,7 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    noteCheckedAccess(vaddr);
     try
     {
         return m_memory.read128(vaddr);
@@ -2248,6 +2471,7 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
+    noteCheckedAccess(vaddr);
     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
     try
     {
@@ -2261,6 +2485,7 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
 
 void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
+    noteCheckedAccess(vaddr);
     ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
     try
     {
@@ -2274,6 +2499,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
+    noteCheckedAccess(vaddr);
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
     {
@@ -2288,6 +2514,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
+    noteCheckedAccess(vaddr);
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
     try
     {
@@ -2301,6 +2528,7 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
 {
+    noteCheckedAccess(vaddr);
     alignas(16) uint64_t _parts[2];
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
     ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
@@ -2379,6 +2607,9 @@ void PS2Runtime::postEeEvent(EeEvent event)
 
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
+    cycles = ps2_host::eeCharge(cycles);
+    if (ee_check::putOff(cycles))
+        return false;
     // Most checkpoints only move the clocks forward; the scheduler's full path handles everything else.
     if (m_eeScheduler->tryQuickCheckpoint(cycles))
     {
@@ -2386,7 +2617,7 @@ bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
     }
     if (m_eeScheduler->checkpointDue(cycles))
     {
-        ++t_guestUnwindRequests;
+        ++ee_switch::t_unwindRequests;
         return true;
     }
     return false;
@@ -2530,6 +2761,8 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 void PS2Runtime::run()
 {
     m_stopRequested.store(false, std::memory_order_relaxed);
+    ps2_host::goFirst(); // the window
+    installEeFastFunctions();
     ps2_stubs::resetSifState();
     resetIop();
     ps2_stubs::resetAudioStubState();
@@ -2554,6 +2787,7 @@ void PS2Runtime::run()
 
     // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
     // drawing on the game thread.
+    GSCpuBackend *asyncBackend = nullptr;
     {
         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
         if (!asyncSetting || asyncSetting[0] != '0')
@@ -2561,9 +2795,56 @@ void PS2Runtime::run()
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);
             backend->SetDisplayRegisters(&m_memory.gs());
+            asyncBackend = backend.get();
             m_gs.setRasterBackend(std::move(backend));
         }
     }
+
+    // VIF1, VU1, the GIF and the GS front end run on a graphics thread so the EE can go on to the next frame;
+    // PS2X_GFX_THREAD=0 keeps them inside the DMA kick. Vsync captures need the GS thread, so it stays inline
+    // without it.
+    {
+        const char *gfxSetting = std::getenv("PS2X_GFX_THREAD");
+        if (asyncBackend && (!gfxSetting || gfxSetting[0] != '0'))
+        {
+            ps2gfx::setDeferPredicate([this]()
+                                      {
+                const R5900Context *context = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                if (!context)
+                    context = &m_cpuContext;
+                return (context->vu0_fbrst & ((1u << 10) | (1u << 11))) == 0u; });
+            ps2gfx::start(m_memory);
+            asyncBackend->SetDisplayRegisters(&ps2gfx::captureRegisters());
+        }
+    }
+
+#ifdef PS2X_HAS_PARALLEL_GS
+    // paraLLEl-GS draws on the GPU, with the samples per pixel of the settings (or of PS2X_GS_SSAA, 1 to 16); PS2X_GS_GPU=0
+    // draws on the CPU, which is also what happens when no GPU can run it.
+    std::unique_ptr<ps2gs::GpuRenderer> gpuRenderer;
+    if (const char *gpuSetting = std::getenv("PS2X_GS_GPU"); !gpuSetting || gpuSetting[0] != '0')
+    {
+        gpuRenderer = ps2gs::CreateParallelGsRenderer(static_cast<uint32_t>(ps2_host::HostScreen::instance().samples()));
+        if (gpuRenderer)
+        {
+            const GSRegisters &display = ps2gfx::active(m_memory) ? ps2gfx::captureRegisters() : m_memory.gs();
+            gpuRenderer->bind(m_memory.gs(), display);
+            // What the front end hands it is drawn on a thread of the renderer's own, unless PS2X_GS_ASYNC=0.
+            const char *async = std::getenv("PS2X_GS_ASYNC");
+            gpuRenderer->setAsync(!async || async[0] != '0');
+            ps2gs::AttachGpuRenderer(m_gs, gpuRenderer.get());
+            ps2_host::HostScreen::instance().attach(gpuRenderer.get());
+            g_sharedPictures.start(*gpuRenderer);
+            std::cout << "[gs] drawing on the GPU with paraLLEl-GS" << std::endl;
+        }
+        else
+        {
+            std::cerr << "[gs] no GPU can run paraLLEl-GS; drawing on the CPU" << std::endl;
+        }
+    }
+#endif
+
+    ps2x::iop::discReplacements() = ps2_host::HostScreen::instance().discFiles();
 
     // Guest calls nest on the host stack and generated functions have very large frames (Bully peaks near 1 MB), so
     // the game thread needs far more than the default stack; see LargeStackThread.h.
@@ -2571,6 +2852,7 @@ void PS2Runtime::run()
     LargeStackThread gameThread(kGameThreadStackBytes, [&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        ps2_host::goFirst();
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -2626,41 +2908,49 @@ void PS2Runtime::run()
         });
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+        const double turnBegins = GetTime();
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        const double turnTaken = GetTime();
 
         BeginDrawing();
         ClearBackground(BLACK);
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
-        const float screenWidth = static_cast<float>(GetScreenWidth());
-        const float screenHeight = static_cast<float>(GetScreenHeight());
-        // Bully's widescreen patch squeezes the picture horizontally while 3D gameplay runs; show it 16:9 then and in
-        // the source aspect otherwise (menus, movies).
+        // Bully in its widescreen mode (the console reports 16:9, see GetOsdConfigParam) draws every screen squeezed
+        // 4:3 -> 16:9, as a 16:9 television expects; the game keeps that setting in the byte at 0x6C702E (the player
+        // can turn it off in the options). Show the picture 16:9 then and in the source aspect otherwise.
         float displayAspect = srcWidth / srcHeight;
         if (g_ps2WideCapable.load(std::memory_order_relaxed))
         {
-            uint16_t squeezed = 0u;
-            if (const uint8_t *ram = m_memory.getRDRAM())
-                std::memcpy(&squeezed, ram + 0x22280Cu, sizeof(squeezed));
-            if (squeezed == 0xBEC0u)
+            if (const uint8_t *ram = m_memory.getRDRAM(); ram != nullptr && ram[0x6C702Eu] == 1u)
                 displayAspect = 16.0f / 9.0f;
         }
-        const float dstHeight = std::min(screenHeight, screenWidth / displayAspect);
-        const float dstWidth = dstHeight * displayAspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
-        const Rectangle dstRect{
-            (screenWidth - dstWidth) * 0.5f,
-            (screenHeight - dstHeight) * 0.5f,
-            dstWidth,
-            dstHeight};
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        const bool paused = GamePaused(m_memory.getRDRAM());
+        ps2_host::HostScreen &screen = ps2_host::HostScreen::instance();
+        screen.update(paused, m_eeScheduler->currentVSyncTick());
+        const Texture2D &shown = g_sharedPicture.id != 0u ? g_sharedPicture : frameTex;
+        const auto drawAll = [&](float width, float height) { screen.draw(shown, g_sharedPicture.id != 0u ? g_sharedPictures.number() : m_eeScheduler->currentVSyncTick(),
+                        g_sharedPicture.id != 0u ? g_sharedPictures.flips() : ps2perf::frameRate().pictures(), srcRect, displayAspect, width, height, paused); };
+        drawAll(static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
+        const double turnDrawn = GetTime();
         EndDrawing();
+        screen.turned(turnTaken - turnBegins, turnDrawn - turnTaken, GetTime() - turnDrawn);
 
-        if (WindowShouldClose())
+        screen.takeShots(drawAll);
+
+        // PS2X_EXIT_AFTER=<seconds> ends a scripted run the same way closing the window does (a hidden window cannot
+        // be closed from outside).
+        static const double s_exitAfter = []
+        {
+            const char *text = std::getenv("PS2X_EXIT_AFTER");
+            return text != nullptr ? std::atof(text) : 0.0;
+        }();
+        if (WindowShouldClose() || (s_exitAfter > 0.0 && GetTime() >= s_exitAfter))
         {
             RUNTIME_LOG("[run] window close requested, breaking out of loop");
             requestStop();
@@ -2673,12 +2963,17 @@ void PS2Runtime::run()
     {
         gameThread.join();
     }
+    ps2gfx::stop();
+    ps2gfx::setDeferPredicate(nullptr);
+    ps2gs::AttachGpuRenderer(m_gs, nullptr);
+    ps2_host::HostScreen::instance().attach(nullptr);
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {
         m_debugUiShutdownCallback(*this, m_debugUiUserData);
         m_debugUiInitialized = false;
     }
+    g_sharedPictures.stop();
     UnloadTexture(frameTex);
     CloseWindow();
 

@@ -1,6 +1,13 @@
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_key_bindings.h"
+#include "runtime/ps2_keyboard_mouse.h"
 #include "ps2_host_backend.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace
 {
@@ -25,7 +32,127 @@ namespace
     constexpr uint16_t PAD_L2 = 0x0100u;
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+namespace
+{
+    std::mutex g_keyboardMouseMutex;
+    uint16_t g_keyButtons = 0u;
+    ps2_host::PadStick g_keyStick;
+    ps2_host::MouseAxis g_mouseYaw, g_mousePitch;
+    uint16_t g_wheelButtons[2] = {}; // what the wheel presses, up and down
+    int g_wheelSteps = 0;            // turns of the wheel still to be told to the game, one press each
+    uint16_t g_wheelHeld = 0u;       // the button of the turn being told
+    std::chrono::steady_clock::time_point g_lastPad{};
+    ps2_host::KeyboardMousePad g_lastState;
+    int g_wheelReads = 0;
+}
+
+void ps2_host::pollKeyboardMouse(const KeyBindings &bindings)
+{
+    static bool s_captured = false, s_panel = false, s_release = false;
+    static const bool s_curve = []
+    {
+        const char *text = std::getenv("PS2X_CAMERA_CURVE");
+        float dead = 0.0f, top = 0.0f;
+        if (text == nullptr || std::sscanf(text, "%f,%f", &dead, &top) != 2 || dead < 0.0f || dead > 120.0f || top <= 0.0f)
+            return false;
+        kCameraDeadZone = dead;
+        kCameraTopRate = top;
+        return true;
+    }();
+    static_cast<void>(s_curve);
+
+    if (IsKeyPressed(KEY_F1))
+        s_panel = !s_panel; // the debug panel needs the pointer
+    const bool menu = menuOpen.load(std::memory_order_relaxed);
+    const bool capture = IsWindowFocused() && !IsWindowHidden() && !s_panel && !menu;
+    const bool changed = capture != s_captured;
+    if (changed)
+    {
+        capture ? DisableCursor() : EnableCursor();
+        s_captured = capture;
+    }
+
+    struct Button
+    {
+        PadAction action;
+        uint16_t bit;
+    };
+    static constexpr Button kButtons[] = {
+        {PadAction::Cross, PAD_CROSS}, {PadAction::Square, PAD_SQUARE}, {PadAction::Triangle, PAD_TRIANGLE}, {PadAction::Circle, PAD_CIRCLE},
+        {PadAction::L1, PAD_L1},       {PadAction::R1, PAD_R1},         {PadAction::L2, PAD_L2},             {PadAction::R2, PAD_R2},
+        {PadAction::L3, PAD_L3},       {PadAction::R3, PAD_R3},         {PadAction::Start, PAD_START},       {PadAction::Select, PAD_SELECT},
+        {PadAction::Up, PAD_UP},       {PadAction::Down, PAD_DOWN},     {PadAction::Left, PAD_LEFT},         {PadAction::Right, PAD_RIGHT}};
+    const auto down = [](int code)
+    {
+        if (code < key_code::kMouse)
+            return IsKeyDown(code);
+        return s_captured && code <= key_code::kMouse + MOUSE_BUTTON_BACK && IsMouseButtonDown(code - key_code::kMouse);
+    };
+    const auto held = [&](PadAction action) { return bindings.held(action, down); };
+    uint16_t buttons = 0u, wheelButtons[2] = {};
+    for (const Button &button : kButtons)
+    {
+        if (held(button.action))
+            buttons |= button.bit;
+        for (const int code : bindings.of(button.action))
+        {
+            if (code == key_code::kWheelUp || code == key_code::kWheelDown)
+                wheelButtons[code == key_code::kWheelUp ? 0 : 1] = button.bit;
+        }
+    }
+
+    // The game does not see the keys of the settings menu, nor the one that closed it until it is let go.
+    s_release = menu || (s_release && (buttons != 0u || IsMouseButtonDown(MOUSE_BUTTON_LEFT)));
+
+    const Vector2 motion = GetMouseDelta();
+    const float wheel = GetMouseWheelMove();
+    constexpr double kRadiansPerCount = 0.0022;
+    std::lock_guard<std::mutex> lock(g_keyboardMouseMutex);
+    if (s_release)
+    {
+        g_keyButtons = 0u;
+        g_keyStick = {};
+        g_wheelSteps = 0;
+        return;
+    }
+    g_keyButtons = buttons;
+    g_keyStick = movementStick(held(PadAction::Leftward), held(PadAction::Rightward), held(PadAction::Forward), held(PadAction::Backward), held(PadAction::Slowly));
+    std::copy(std::begin(wheelButtons), std::end(wheelButtons), std::begin(g_wheelButtons));
+    if (s_captured && !changed) // the pointer jumps when it is caught
+    {
+        const double speed = kRadiansPerCount * static_cast<double>(mouseSpeed.load(std::memory_order_relaxed));
+        g_mouseYaw.add(static_cast<double>(motion.x) * speed);
+        g_mousePitch.add(static_cast<double>(motion.y) * (mouseInvertY.load(std::memory_order_relaxed) ? -speed : speed));
+        g_wheelSteps = std::clamp(g_wheelSteps + (wheel > 0.0f ? 1 : wheel < 0.0f ? -1 : 0), -3, 3);
+    }
+}
+
+ps2_host::KeyboardMousePad ps2_host::keyboardMousePad()
+{
+    std::lock_guard<std::mutex> lock(g_keyboardMouseMutex);
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - g_lastPad).count();
+    g_lastState.buttons = static_cast<uint16_t>(g_keyButtons | g_wheelHeld);
+    g_lastState.left = g_keyStick;
+    if (seconds < 0.006)
+        return g_lastState; // the game asks again within the same frame
+    g_lastPad = now;
+    const double frame = std::min(seconds, 0.05);
+    g_lastState.right = {g_mouseYaw.take(frame), g_mousePitch.take(frame)};
+    // A step of the wheel is a short press followed by a release, so that the game counts every one.
+    if (g_wheelReads == 0 && g_wheelSteps != 0)
+    {
+        g_wheelHeld = g_wheelButtons[g_wheelSteps > 0 ? 0 : 1];
+        g_wheelSteps += g_wheelSteps > 0 ? -1 : 1;
+        g_wheelReads = 4;
+    }
+    else if (g_wheelReads > 0 && --g_wheelReads < 2)
+        g_wheelHeld = 0u;
+    g_lastState.buttons = static_cast<uint16_t>(g_keyButtons | g_wheelHeld);
+    return g_lastState;
+}
+
+bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
         return false;
@@ -39,7 +166,19 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
 
     uint16_t btns = 0xFFFFu;
     constexpr int kGamepad = 0;
-    const bool useGamepad = IsGamepadAvailable(kGamepad);
+    // As with the keys, what is pressed for the settings menu is not for the game.
+    static bool s_padRelease = false;
+    const auto anyButton = []
+    {
+        for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
+        {
+            if (IsGamepadButtonDown(kGamepad, button))
+                return true;
+        }
+        return false;
+    };
+    s_padRelease = ps2_host::menuOpen.load(std::memory_order_relaxed) || (s_padRelease && anyButton());
+    const bool useGamepad = IsGamepadAvailable(kGamepad) && !s_padRelease;
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
@@ -87,36 +226,21 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         data[4] = static_cast<uint8_t>(128 + rx * 127);
         data[5] = static_cast<uint8_t>(128 + ry * 127);
     }
-    else
+
+    // The keyboard and the mouse work next to a pad: whichever pushes a stick further moves it.
+    if (port == 0)
     {
-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
-            clearBit(PAD_UP);
-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
-            clearBit(PAD_DOWN);
-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
-            clearBit(PAD_LEFT);
-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
-            clearBit(PAD_RIGHT);
-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
-            clearBit(PAD_CROSS);
-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-            clearBit(PAD_CIRCLE);
-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
-            clearBit(PAD_SQUARE);
-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
-            clearBit(PAD_TRIANGLE);
-        if (IsKeyDown(KEY_Q))
-            clearBit(PAD_L1);
-        if (IsKeyDown(KEY_E))
-            clearBit(PAD_R1);
-        if (IsKeyDown(KEY_LEFT_SHIFT))
-            clearBit(PAD_L2);
-        if (IsKeyDown(KEY_RIGHT_SHIFT))
-            clearBit(PAD_R2);
-        if (IsKeyDown(KEY_ENTER))
-            clearBit(PAD_START);
-        if (IsKeyDown(KEY_TAB))
-            clearBit(PAD_SELECT);
+        const ps2_host::KeyboardMousePad keys = ps2_host::keyboardMousePad();
+        btns = static_cast<uint16_t>(btns & ~keys.buttons);
+        const auto further = [](uint8_t &axis, uint8_t other)
+        {
+            if (std::abs(other - 128) > std::abs(axis - 128))
+                axis = other;
+        };
+        further(data[4], keys.right.x);
+        further(data[5], keys.right.y);
+        further(data[6], keys.left.x);
+        further(data[7], keys.left.y);
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);

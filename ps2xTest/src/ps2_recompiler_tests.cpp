@@ -430,6 +430,66 @@ static bool writeMinimalMipsElfWithStandaloneEntryBlock(const std::filesystem::p
     return writer.save(elfPath.string());
 }
 
+// A function and an entry_ block that begins inside it and goes on past its end, with a loop in the part that sticks out.
+static bool writeMinimalMipsElfWithEntryBlockPastItsFunction(const std::filesystem::path &elfPath)
+{
+    ELFIO::elfio writer;
+    writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
+    writer.set_os_abi(ELFIO::ELFOSABI_NONE);
+    writer.set_type(ELFIO::ET_EXEC);
+    writer.set_machine(ELFIO::EM_MIPS);
+    writer.set_entry(0x00100000u);
+
+    ELFIO::section *text = writer.sections.add(".text");
+    text->set_type(ELFIO::SHT_PROGBITS);
+    text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+    text->set_addr_align(4);
+    text->set_address(0x00100000u);
+
+    const std::array<uint32_t, 10> textWords = {
+        0x24020001u, // owner at 0x00100000: addiu $v0, $zero, 1
+        0x24420001u, // addiu $v0, $v0, 1
+        0x03E00008u, // entry_00100008: jr $ra
+        0x00000000u, // nop; owner ends here
+        0x24060008u, // 0x00100010: addiu $a2, $zero, 8
+        0x24C6FFFFu, // 0x00100014: addiu $a2, $a2, -1
+        0x1CC0FFFEu, // bgtz $a2, 0x00100014
+        0x00000000u, // nop
+        0x03E00008u, // jr $ra
+        0x00000000u  // nop
+    };
+    text->set_data(reinterpret_cast<const char *>(textWords.data()),
+                   static_cast<ELFIO::Elf_Word>(textWords.size() * sizeof(uint32_t)));
+
+    ELFIO::section *strtab = writer.sections.add(".strtab");
+    strtab->set_type(ELFIO::SHT_STRTAB);
+    strtab->set_addr_align(1);
+
+    ELFIO::section *symtab = writer.sections.add(".symtab");
+    symtab->set_type(ELFIO::SHT_SYMTAB);
+    symtab->set_info(1);
+    symtab->set_link(strtab->get_index());
+    symtab->set_addr_align(4);
+    symtab->set_entry_size(writer.get_default_entry_size(ELFIO::SHT_SYMTAB));
+
+    ELFIO::symbol_section_accessor symbols(writer, symtab);
+    ELFIO::string_section_accessor strings(strtab);
+    symbols.add_symbol(strings, "", 0, 0,
+                       ELFIO::STB_LOCAL, ELFIO::STT_NOTYPE, 0, ELFIO::SHN_UNDEF);
+    symbols.add_symbol(strings, "owner", 0x00100000u, 0x10u,
+                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
+    symbols.add_symbol(strings, "entry_00100008", 0x00100008u, 0x20u,
+                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
+
+    ELFIO::segment *textSegment = writer.segments.add();
+    textSegment->set_type(ELFIO::PT_LOAD);
+    textSegment->set_flags(ELFIO::PF_R | ELFIO::PF_X);
+    textSegment->set_align(0x1000);
+    textSegment->add_section_index(text->get_index(), text->get_addr_align());
+
+    return writer.save(elfPath.string());
+}
+
 static bool writeMinimalMipsElfWithDelaySlotOnNextFunction(const std::filesystem::path &elfPath)
 {
     ELFIO::elfio writer;
@@ -1771,6 +1831,47 @@ void register_ps2_recompiler_tests()
                     std::istreambuf_iterator<char>()};
                 t.IsTrue(registration.find("// 0x100008") != std::string::npos,
                          "JAL return address inside a standalone entry_ block should be registered as a resume point");
+            }
+
+            std::error_code removeError;
+            std::filesystem::remove_all(tempRoot, removeError);
+        });
+
+        tc.Run("an entry_ block that goes past the end of its function can be resumed in that part", [](TestCase &t) {
+            const std::string uniqueSuffix =
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::filesystem::path tempRoot =
+                std::filesystem::temp_directory_path() / ("ps2recomp-entry-past-end-" + uniqueSuffix);
+            const std::filesystem::path elfPath = tempRoot / "entry-past-end.elf";
+            const std::filesystem::path configPath = tempRoot / "entry-past-end.toml";
+            const std::filesystem::path outputPath = tempRoot / "output";
+            std::filesystem::create_directories(tempRoot);
+
+            const bool elfWritten = writeMinimalMipsElfWithEntryBlockPastItsFunction(elfPath);
+            const bool configWritten = writeRecompilerTestConfig(configPath, elfPath, outputPath, {});
+            t.IsTrue(elfWritten && configWritten, "the inputs should be generated");
+
+            if (elfWritten && configWritten)
+            {
+                PS2Recompiler recompiler(configPath.string());
+                t.IsTrue(recompiler.initialize(), "the config should initialize");
+                t.IsTrue(recompiler.recompile(), "the program should recompile");
+                recompiler.generateOutput();
+
+                const auto read = [](const std::filesystem::path &path)
+                {
+                    std::ifstream file(path);
+                    return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+                };
+                // The loop at 0x100014 is a point where the scheduler may take over. If the table does not have it, the
+                // thread that was there cannot go on (Bully froze like this in a loop of eight steps).
+                std::string code;
+                for (const auto &file : std::filesystem::directory_iterator(outputPath))
+                    code += file.path().filename() == "register_functions.cpp" ? std::string() : read(file.path());
+                t.IsTrue(code.find("ctx->pc = 0x100014u;") != std::string::npos && code.find("eeCheckpointDue") != std::string::npos,
+                         "the loop should have a checkpoint");
+                t.IsTrue(read(outputPath / "register_functions.cpp").find("// 0x100014") != std::string::npos,
+                         "the head of the loop should be registered as a resume point");
             }
 
             std::error_code removeError;

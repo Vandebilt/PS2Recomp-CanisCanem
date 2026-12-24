@@ -2,8 +2,11 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "runtime/ee_scheduler.h"
+#include "PreciseWait.h"
 #include "VBlankPacing.h"
 
+#include <mutex>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -199,6 +202,62 @@ namespace
         runtime->requestStop();
     }
 
+    // A function that spends its time in a loop with checkpoints, as recompiled code does, while vblanks go by.
+    constexpr uint32_t kBusyPc = 0x00161000u, kBusyHandlerPc = 0x00161100u, kSleeperPc = 0x00161200u, kSleeperResumePc = 0x00161204u;
+    int g_busyEntries = 0, g_busyUnwound = 0, g_busyHandled = 0, g_busyGoal = 0, g_sleeperId = 0;
+    uint32_t g_busyRegister = 0u;
+
+    void schedulerBusy(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (++g_busyEntries == 1)
+        {
+            runtime->eeScheduler().addIrqHandler(false, 2u, kBusyHandlerPc, true, 0u, 0u, 0u);
+            setRegU32(*ctx, 16, 0x1234u);
+        }
+        for (int i = 0; g_busyHandled < g_busyGoal && i < 50000000; ++i)
+        {
+            if (runtime->eeCheckpointDue(5000u))
+            {
+                ++g_busyUnwound;
+                ctx->pc = kBusyPc;
+                return;
+            }
+        }
+        g_dispatchTrace.push_back(4);
+        g_busyRegister = getRegU32(ctx, 16);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void schedulerBusyHandler(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_busyHandled;
+        g_dispatchTrace.push_back(2);
+        setRegU32(*ctx, 16, 0xBADu); // its registers are its own
+        for (int i = 0; i < 100; ++i)
+        {
+            if (runtime->eeCheckpointDue(32u))
+                break; // nothing to go back to: the rest of a handler this short does not matter here
+        }
+        if (g_sleeperId != 0)
+            runtime->eeScheduler().wakeupThread(g_sleeperId, true);
+        ctx->pc = 0u;
+    }
+
+    void schedulerSleeper(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(1);
+        ctx->pc = kSleeperResumePc;
+        runtime->eeScheduler().sleepCurrent();
+    }
+
+    void schedulerSleeperResume(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(3);
+        g_sleeperId = 0;
+        ctx->pc = 0u;
+    }
+
     void schedulerIrqStackHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
     {
         g_irqObservedSp = getRegU32(ctx, 29);
@@ -380,6 +439,31 @@ void register_ps2_runtime_interrupt_tests()
 {
     MiniTest::Case("PS2RuntimeInterrupt", [](TestCase &tc)
     {
+        tc.Run("a wait of the scheduler ends when it has to, or as soon as something happens", [](TestCase &t)
+        {
+            using Clock = std::chrono::steady_clock;
+            std::mutex mutex;
+            std::vector<double> late;
+            for (int i = 0; i < 30; ++i)
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                const auto deadline = Clock::now() + std::chrono::microseconds(3300);
+                t.IsFalse(ee_pacing::waitUntil(lock, deadline, []() { return false; }), "nothing happened");
+                t.IsTrue(lock.owns_lock(), "with the lock taken again");
+                late.push_back(std::chrono::duration<double, std::milli>(Clock::now() - deadline).count());
+            }
+            std::sort(late.begin(), late.end());
+            t.IsTrue(late.front() >= 0.0, "never early");
+            t.IsTrue(late[15] < 0.5, "and late by next to nothing"); // the median: the computer may have other things to do
+            std::atomic<bool> happened{false};
+            std::thread other([&happened]() { std::this_thread::sleep_for(std::chrono::milliseconds(5)); happened.store(true); });
+            std::unique_lock<std::mutex> lock(mutex);
+            const auto begin = Clock::now();
+            t.IsTrue(ee_pacing::waitUntil(lock, begin + std::chrono::seconds(5), [&happened]() { return happened.load(); }), "it happened");
+            t.IsTrue(Clock::now() - begin < std::chrono::seconds(2), "long before the deadline");
+            other.join();
+        });
+
         tc.Run("negative interrupt-safe EE syscall ids dispatch", [](TestCase &t)
         {
             TestEnv env;
@@ -569,6 +653,51 @@ void register_ps2_runtime_interrupt_tests()
                      "the dispatcher should run wait, IRQ frame, then the resumed base context in exact order");
             t.Equals(g_lastIntcArg.load(std::memory_order_relaxed), 0xCAFEu,
                      "the IRQ frame should receive its registered argument");
+        });
+
+        tc.Run("an interrupt runs on top of the code it interrupts, which goes on where it was", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kBusyPc, schedulerBusy);
+            env.runtime.registerFunction(kBusyHandlerPc, schedulerBusyHandler);
+            g_dispatchTrace.clear();
+            g_busyEntries = g_busyUnwound = g_busyHandled = g_sleeperId = 0;
+            g_busyRegister = 0u;
+            g_busyGoal = 4;
+            R5900Context mainContext{};
+            mainContext.pc = kBusyPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            t.Equals(g_busyHandled, 4, "every vblank reaches its handler");
+            t.IsTrue(g_busyEntries == 1 && g_busyUnwound == 0, "the interrupted call should not be given up");
+            t.Equals(g_busyRegister, 0x1234u, "and its registers are as they were");
+        });
+
+        tc.Run("an interrupt that wakes a more important thread hands over to it at once", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kBusyPc, schedulerBusy);
+            env.runtime.registerFunction(kBusyHandlerPc, schedulerBusyHandler);
+            env.runtime.registerFunction(kSleeperPc, schedulerSleeper);
+            env.runtime.registerFunction(kSleeperResumePc, schedulerSleeperResume);
+            g_dispatchTrace.clear();
+            g_busyEntries = g_busyUnwound = g_busyHandled = 0;
+            g_busyRegister = 0u;
+            g_busyGoal = 1;
+            R5900Context mainContext{};
+            mainContext.pc = kBusyPc;
+            EeScheduler &scheduler = env.runtime.eeScheduler();
+            scheduler.reset(env.rdram.data(), mainContext);
+            scheduler.changePriority(EeScheduler::kMainThreadId, 20, false, g_busyUnwound);
+            g_busyUnwound = 0;
+            g_sleeperId = scheduler.createThread(EeThreadCreateParams{0, kSleeperPc, 0x20000u, 0x800u, 0, 5, 0});
+            scheduler.startThread(g_sleeperId, 0u, mainContext, false);
+            scheduler.run();
+
+            const std::vector<int> expected{1, 2, 3, 4};
+            t.IsTrue(g_dispatchTrace == expected, "sleeper, handler, the sleeper awake and only then the interrupted code");
+            t.Equals(g_busyRegister, 0x1234u, "whose registers are as they were");
         });
 
         tc.Run("IRQ callbacks use an isolated invocation stack", [](TestCase &t)

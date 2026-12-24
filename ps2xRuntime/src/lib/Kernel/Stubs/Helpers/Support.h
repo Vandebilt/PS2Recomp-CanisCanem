@@ -1,3 +1,5 @@
+#include "ps2x/iop/disc_replacements.h"
+
 #include <algorithm>
 #include <cctype>
 
@@ -15,6 +17,7 @@ namespace
     };
 
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
+    std::filesystem::path g_cdFilesRoot;
     std::unordered_map<std::string, std::filesystem::path> g_cdLeafIndex;
     std::unordered_map<std::string, std::filesystem::path> g_cdLoosePathIndex;
     std::filesystem::path g_cdLeafIndexRoot;
@@ -335,6 +338,14 @@ namespace
             return false;
         }
 
+        // Neither the names nor the sectors of the files of another disc mean anything here.
+        const std::filesystem::path root = getCdRootPath();
+        if (g_cdFilesRoot != root)
+        {
+            g_cdFilesByKey.clear();
+            g_cdFilesRoot = root;
+        }
+
         auto existing = g_cdFilesByKey.find(key);
         if (existing != g_cdFilesByKey.end())
         {
@@ -343,7 +354,6 @@ namespace
             return true;
         }
 
-        const std::filesystem::path root = getCdRootPath();
         std::filesystem::path path = cdHostPath(ps2Path);
         std::error_code ec;
         if (!std::filesystem::exists(path, ec) || ec || !std::filesystem::is_regular_file(path, ec))
@@ -383,6 +393,8 @@ namespace
             }
         }
 
+        const std::filesystem::path ofDisc = path;
+        path = ps2x::iop::replacedDiscFile(ofDisc, root);
         const uint64_t sizeBytes = std::filesystem::file_size(path, ec);
         if (ec)
         {
@@ -398,7 +410,7 @@ namespace
         // Games pass this sector to their own IOP modules, so it has to be the drive's number.
         // A made-up one is only used when the drive has none (empty file, or a disc image).
         uint32_t driveLbn = 0;
-        if (sizeBytes != 0u && driveSector && driveSector(path, driveLbn))
+        if (sizeBytes != 0u && driveSector && driveSector(ofDisc, driveLbn))
         {
             entry.baseLbn = driveLbn;
         }

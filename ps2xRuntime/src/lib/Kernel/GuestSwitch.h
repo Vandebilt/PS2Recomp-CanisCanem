@@ -19,6 +19,10 @@ namespace ee_switch
     // dispatchGuestBranch that called the stub, or cleared by the scheduler loop when the stub was entered from there.
     inline thread_local bool t_deferred = false;
 
+    // Times a guest call was cut short for the scheduler to take over. A caller that sees it change during a call knows that the
+    // callee has not returned, wherever $pc is.
+    inline thread_local uint64_t t_unwindRequests = 0u;
+
     struct MayDeferScope
     {
         explicit MayDeferScope(bool allowed) noexcept { t_mayDefer = allowed; }

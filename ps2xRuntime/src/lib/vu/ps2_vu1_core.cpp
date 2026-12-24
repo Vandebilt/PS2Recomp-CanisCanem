@@ -4,9 +4,11 @@
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 #include "ps2_vu1_ops.h"
+#include "ps2_vu1_program.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfenv>
 #include <cmath>
 #include <cstdio>
@@ -343,20 +345,27 @@ void VU1Interpreter::execFmac(FmacOp op, float *dst, const float *vs, const floa
     default:
     {
         const __m128 accv = vuNormalizeFour(_mm_loadu_ps(acc));
-        prLo = _mm_mul_pd(vsLo, bLo);
+        prLo = _mm_mul_pd(vsLo, bLo); // classifies the product for the sticky flags
         prHi = _mm_mul_pd(vsHi, bHi);
         productSum = true;
+        // The multiplier hands the adder a single-precision product: truncated, and zero when it underflows. The
+        // result and its flags describe the sum of that value and ACC.
+        const __m128 term = vuNormalizeFour(_mm_mul_ps(vsv, bv));
+        const __m128d accLo = _mm_cvtps_pd(accv);
+        const __m128d accHi = _mm_cvtps_pd(_mm_movehl_ps(accv, accv));
+        const __m128d termLo = _mm_cvtps_pd(term);
+        const __m128d termHi = _mm_cvtps_pd(_mm_movehl_ps(term, term));
         if (op == FmacOp::Msub)
         {
-            res = _mm_sub_ps(accv, _mm_mul_ps(vsv, bv));
-            exLo = _mm_sub_pd(_mm_cvtps_pd(accv), prLo);
-            exHi = _mm_sub_pd(_mm_cvtps_pd(_mm_movehl_ps(accv, accv)), prHi);
+            res = _mm_sub_ps(accv, term);
+            exLo = _mm_sub_pd(accLo, termLo);
+            exHi = _mm_sub_pd(accHi, termHi);
         }
         else
         {
-            res = _mm_add_ps(accv, _mm_mul_ps(vsv, bv));
-            exLo = _mm_add_pd(_mm_cvtps_pd(accv), prLo);
-            exHi = _mm_add_pd(_mm_cvtps_pd(_mm_movehl_ps(accv, accv)), prHi);
+            res = _mm_add_ps(accv, term);
+            exLo = _mm_add_pd(accLo, termLo);
+            exHi = _mm_add_pd(accHi, termHi);
         }
         break;
     }
@@ -430,9 +439,10 @@ void VU1Interpreter::execFmac(FmacOp op, float *dst, const float *vs, const floa
         {
             const float bv = b[c * bStride];
             const float a = normalizeOperand(acc[c]);
-            result[c] = a + vs[c] * bv;
+            const float term = normalizeOperand(vs[c] * bv);
+            result[c] = a + term;
             product[c] = static_cast<long double>(vs[c]) * static_cast<long double>(bv);
-            exact[c] = static_cast<long double>(a) + product[c];
+            exact[c] = static_cast<long double>(a) + static_cast<long double>(term);
         }
         break;
     case FmacOp::Msub:
@@ -440,9 +450,10 @@ void VU1Interpreter::execFmac(FmacOp op, float *dst, const float *vs, const floa
         {
             const float bv = b[c * bStride];
             const float a = normalizeOperand(acc[c]);
-            result[c] = a - vs[c] * bv;
+            const float term = normalizeOperand(vs[c] * bv);
+            result[c] = a - term;
             product[c] = static_cast<long double>(vs[c]) * static_cast<long double>(bv);
-            exact[c] = static_cast<long double>(a) - product[c];
+            exact[c] = static_cast<long double>(a) - static_cast<long double>(term);
         }
         break;
     }
@@ -467,8 +478,9 @@ void VU1Interpreter::execFmacCross(bool accumulate, float *dst, const float *vs,
         if (accumulate)
         {
             const float a = normalizeOperand(acc[c]);
-            result[c] = a - left * right;
-            exact[c] = static_cast<long double>(a) - product[c];
+            const float term = normalizeOperand(left * right);
+            result[c] = a - term;
+            exact[c] = static_cast<long double>(a) - static_cast<long double>(term);
         }
         else
         {
@@ -948,10 +960,9 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
     return VU1FmacOps::decodePair(lower, upper, m_unit == Unit::VU0);
 }
 
-// ---- Microprograms translated ahead of time (ps2_vu1_ops.h, tools/vu1gen.py) -------------------------------------
+// ---- Microprograms translated ahead of time (ps2_vu1_program.h, tools/vu1gen.py) -------------------------------------
 // The generated sources define vu1RegisterGeneratedPrograms(); without them the weak default does nothing and every
-// program runs in the interpreter. A program is selected by the hash of the whole 16 KB micro memory image, which is
-// computed when the decode cache is rebuilt (that is, once per upload of microcode), never per run.
+// program runs in the interpreter. The programs whose code is in micro memory are looked up once per upload of microcode.
 #if defined(_MSC_VER)
 extern "C" void vu1RegisterGeneratedPrograms();
 extern "C" void vu1RegisterGeneratedProgramsNone() {}
@@ -960,42 +971,47 @@ extern "C" void vu1RegisterGeneratedProgramsNone() {}
 extern "C" __attribute__((weak)) void vu1RegisterGeneratedPrograms();
 #endif
 
-uint64_t vu1CodeHash(const uint8_t *code, uint32_t size)
+uint64_t vu1CodeHash(const uint8_t *code, const VU1TranslatedProgram::Range *ranges, uint32_t count)
 {
-    uint64_t hash = 0x9E3779B97F4A7C15ull ^ size;
-    for (uint32_t offset = 0; offset + 8u <= size; offset += 8u)
+    uint64_t hash = 0x9E3779B97F4A7C15ull;
+    for (uint32_t i = 0u; i < count; ++i)
     {
-        uint64_t word = 0;
-        std::memcpy(&word, code + offset, sizeof(word));
-        hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
-        hash ^= hash >> 32;
+        for (uint32_t offset = ranges[i].begin; offset < ranges[i].end; offset += 8u)
+        {
+            uint64_t word = 0;
+            std::memcpy(&word, code + offset, sizeof(word));
+            hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
+            hash ^= hash >> 32;
+        }
     }
     return hash;
 }
 
 namespace
 {
-    std::vector<const VU1CompiledProgram *> &compiledPrograms()
+    std::vector<VU1TranslatedProgram> &translatedPrograms()
     {
-        static std::vector<const VU1CompiledProgram *> programs;
+        static std::vector<VU1TranslatedProgram> programs;
         return programs;
     }
 
-    // The program selected for each interpreter instance (there is one per VU in the runtime, a few in tests): the
-    // slot is valid for the code pointer and upload generation it was selected for.
-    struct CompiledSlot
+    // Programs present in the micro memory of each interpreter object. The association lives here (not in the class) so that
+    // the public header does not depend on the generated code; there is one VU1 per PS2 and a handful in the tests.
+    struct TranslatedSlot
     {
         const void *owner = nullptr;
         const uint8_t *code = nullptr;
-        uint64_t generation = 0;
-        const VU1CompiledProgram *program = nullptr;
+        uint64_t generation = 0u;
+        uint32_t count = 0u;
+        std::array<const VU1TranslatedProgram *, 4> programs{};
     };
-    std::array<CompiledSlot, 8> g_compiledSlots{};
-    uint32_t g_compiledSlotCursor = 0;
+    std::array<TranslatedSlot, 8> g_translatedSlots{};
+    // Interpreters on different threads (the tests have several) must not pick the same slot.
+    std::atomic<uint32_t> g_translatedSlotCursor{0};
 
-    // PS2X_VU1_COMPILED=0 runs everything in the interpreter; PS2X_VU1_COMPILED_LOG=1 reports the programs found and
-    // the micro memory images that have no generated program.
-    bool compiledProgramsEnabled()
+    // PS2X_VU1_COMPILED=0 runs everything in the interpreter; PS2X_VU1_COMPILED_LOG=1 reports the programs found, the micro
+    // memory images that have none, and how the runs were executed.
+    bool translatedProgramsEnabled()
     {
         static const bool enabled = []
         {
@@ -1005,7 +1021,7 @@ namespace
         return enabled;
     }
 
-    bool compiledProgramsLogged()
+    bool translatedProgramsLogged()
     {
         static const bool logged = std::getenv("PS2X_VU1_COMPILED_LOG") != nullptr;
         return logged;
@@ -1026,29 +1042,37 @@ namespace
         (void)registered;
     }
 
-    void attachCompiledProgram(const void *owner, const uint8_t *code, uint32_t codeSize, uint64_t generation, bool isVu1)
+    // Each micro memory image is reported once.
+    void logImage(const uint8_t *code, uint32_t codeSize, const TranslatedSlot &found)
+    {
+        static std::vector<uint64_t> seen;
+        const VU1TranslatedProgram::Range all{0u, static_cast<uint16_t>(codeSize)};
+        const uint64_t hash = vu1CodeHash(code, &all, 1u);
+        if (std::find(seen.begin(), seen.end(), hash) != seen.end())
+            return;
+        seen.push_back(hash);
+        std::fprintf(stderr, "[vu1-compiled] micro memory image %016llx:", static_cast<unsigned long long>(hash));
+        for (uint32_t i = 0u; i < found.count; ++i)
+            std::fprintf(stderr, " %s", found.programs[i]->name);
+        std::fprintf(stderr, "%s\n", found.count == 0u ? " no translated program (interpreter)" : "");
+    }
+
+    void attachTranslatedPrograms(const void *owner, const uint8_t *code, uint32_t codeSize, uint64_t generation)
     {
         ensureGeneratedProgramsRegistered();
-        const VU1CompiledProgram *found = nullptr;
-        if (isVu1 && codeSize == VU1FmacOps::kProgramCodeSize && compiledProgramsEnabled() && !compiledPrograms().empty())
+        TranslatedSlot found{owner, code, generation, 0u, {}};
+        if (codeSize == VU1FmacOps::kProgramCodeSize && translatedProgramsEnabled())
         {
-            const uint64_t hash = vu1CodeHash(code, codeSize);
-            for (const VU1CompiledProgram *program : compiledPrograms())
+            for (const VU1TranslatedProgram &program : translatedPrograms())
             {
-                if (program->codeHash == hash)
-                {
-                    found = program;
-                    break;
-                }
+                if (found.count < found.programs.size() && vu1CodeHash(code, program.code, program.codeRanges) == program.codeHash)
+                    found.programs[found.count++] = &program;
             }
-            if (compiledProgramsLogged())
-            {
-                std::fprintf(stderr, "[vu1-compiled] micro memory image %016llx: %s\n", static_cast<unsigned long long>(hash),
-                             found != nullptr ? found->name : "no generated program (interpreter)");
-            }
+            if (translatedProgramsLogged())
+                logImage(code, codeSize, found);
         }
-        CompiledSlot *slot = nullptr;
-        for (CompiledSlot &candidate : g_compiledSlots)
+        TranslatedSlot *slot = nullptr;
+        for (TranslatedSlot &candidate : g_translatedSlots)
         {
             if (candidate.owner == owner)
             {
@@ -1057,39 +1081,81 @@ namespace
             }
         }
         if (slot == nullptr)
-            slot = &g_compiledSlots[g_compiledSlotCursor++ % g_compiledSlots.size()];
-        *slot = CompiledSlot{owner, code, generation, found};
+            slot = &g_translatedSlots[g_translatedSlotCursor.fetch_add(1u, std::memory_order_relaxed) % g_translatedSlots.size()];
+        *slot = found;
     }
 
-    const VU1CompiledProgram *findCompiledProgram(const void *owner, const uint8_t *code, uint64_t generation)
+    // The program in micro memory that can start at `pc`.
+    const VU1TranslatedProgram *findTranslatedProgram(const void *owner, const uint8_t *code, uint32_t codeSize, uint64_t generation, uint32_t pc)
     {
-        for (const CompiledSlot &slot : g_compiledSlots)
+        const auto current = [&]() -> const TranslatedSlot *
         {
-            if (slot.owner == owner)
-                return slot.code == code && slot.generation == generation ? slot.program : nullptr;
+            for (const TranslatedSlot &slot : g_translatedSlots)
+            {
+                if (slot.owner == owner)
+                    return slot.code == code && slot.generation == generation ? &slot : nullptr;
+            }
+            return nullptr;
+        };
+        const TranslatedSlot *slot = current();
+        if (slot == nullptr)
+        {
+            attachTranslatedPrograms(owner, code, codeSize, generation);
+            slot = current();
+        }
+        for (uint32_t i = 0u; slot != nullptr && i < slot->count; ++i)
+        {
+            const VU1TranslatedProgram &program = *slot->programs[i];
+            if (std::find(program.entries, program.entries + program.entryCount, pc) != program.entries + program.entryCount)
+                return &program;
         }
         return nullptr;
     }
+
+    // How the runs of VU1 were executed. Interpreters on different threads (only the tests have them) may lose a count.
+    VU1TranslatedCounters g_translatedCounters;
+
+    void countRun(bool found, bool entered, bool ended)
+    {
+        VU1TranslatedCounters &c = g_translatedCounters;
+        ++(!found ? c.missing : !entered ? c.refused : ended ? c.whole : c.left);
+        const uint64_t runs = c.missing + c.refused + c.whole + c.left;
+        if (runs % 100000u == 0u && translatedProgramsLogged())
+            std::fprintf(stderr, "[vu1-compiled] of %llu runs: %llu translated, %llu left halfway, %llu refused (state), %llu without a translation\n",
+                         static_cast<unsigned long long>(runs), static_cast<unsigned long long>(c.whole), static_cast<unsigned long long>(c.left),
+                         static_cast<unsigned long long>(c.refused), static_cast<unsigned long long>(c.missing));
+    }
 }
 
-void vu1RegisterCompiledProgram(const VU1CompiledProgram *program)
+const VU1TranslatedCounters &vu1TranslatedCounters()
 {
-    compiledPrograms().push_back(program);
+    return g_translatedCounters;
+}
+
+void vu1RegisterTranslatedProgram(const VU1TranslatedProgram &program)
+{
+    translatedPrograms().push_back(program);
 }
 
 void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
                                              const PS2Memory *memory, uint64_t generation)
 {
     const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
+    const bool anyDecoded = m_decodedCodeCacheValid && m_cachedCodeSize == codeSize;
     for (uint32_t i = 0; i < pairCount; ++i)
-        m_decodedCodeCache[i] = decodeInstructionPair(vuCode, i * 8u);
+    {
+        // An upload usually replaces a part of the memory. What a pair decodes to depends on its two words alone.
+        uint32_t words[2];
+        std::memcpy(words, vuCode + i * 8u, sizeof(words));
+        if (!anyDecoded || m_decodedCodeCache[i].lower != words[0] || m_decodedCodeCache[i].upper != words[1])
+            m_decodedCodeCache[i] = decodeInstructionPair(vuCode, i * 8u);
+    }
 
     m_cachedVuCode = vuCode;
     m_cachedMemory = memory;
     m_cachedCodeSize = codeSize;
     m_cachedCodeGeneration = generation;
     m_decodedCodeCacheValid = true;
-    attachCompiledProgram(this, vuCode, codeSize, generation, m_unit == Unit::VU1);
 }
 
 const VU1Interpreter::DecodedInstructionPair &VU1Interpreter::getDecodedInstructionPairForPc(
@@ -1195,7 +1261,7 @@ bool VU1Interpreter::runPairs(const uint8_t *vuCode, uint32_t codeSize, uint8_t 
             (useDecodeCache && (fetchPc & 7u) == 0u && fetchPc + 8u <= cachedCodeLimit)
                 ? m_decodedCodeCache[fetchPc >> 3]
                 : getDecodedInstructionPairForPc(vuCode, codeSize, memory, fetchPc);
-        const VU1FmacOps::PairStatus status = VU1FmacOps::issue<kPipelined, false>(
+        const VU1FmacOps::PairStatus status = VU1FmacOps::issue<kPipelined>(
             *this, decoded, vuData, dataSize, codeSize, gs, memory, endCycle, pipelinedWindowStart);
         if (status == VU1FmacOps::PairStatus::Issued)
             continue;
@@ -1216,7 +1282,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const int previousRoundingMode = std::fegetround();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
 #if defined(PS2X_VU1_FAST_FMAC)
-    // The float-domain FMAC classification needs truncating arithmetic and denormals kept (no FTZ/DAZ).
+    // The float-domain FMAC classification needs truncating arithmetic and denormals kept (no FTZ/DAZ): it tells an
+    // underflow from a zero by the value.
     m_floatFmacOk = useVuRounding && (_mm_getcsr() & 0x8040u) == 0u;
 #endif
     const uint64_t budgetEnd = m_cycle + maxCycles;
@@ -1234,38 +1301,33 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     if (m_cycle < pipelinedWindowStart && (m_vfWriteValidMask | m_accWriteValidMask) != 0u)
         drainPipelinedRegisterWrites();
 
-    // Validate the decode cache once per run instead of once per pair: VU code memory cannot change while
-    // this synchronous run executes (only the EE thread writes it, between runs).
+#if defined(PS2X_VU1_TRANSLATED)
+    // A program translated ahead of time runs to its end, or hands the exact state back to the loops below.
+    if (useVuRounding && m_unit == Unit::VU1 && memory != nullptr && vuCode == memory->getVU1Code() && dataSize == VU1FmacOps::kProgramDataSize)
+    {
+        const VU1TranslatedProgram *program = findTranslatedProgram(this, vuCode, codeSize, memory->getVU1CodeGeneration(), m_state.pc);
+        const bool enter = program != nullptr && m_cycle + program->reach < pipelinedWindowStart && VU1Program::canEnter(*this);
+        if (enter)
+            programEnded = VU1Program::run(*this, *program, vuData, static_cast<uint32_t>(pipelinedWindowStart - m_cycle));
+        countRun(program != nullptr, enter, programEnded);
+    }
+#endif
+
+    // Validate the decode cache once per run instead of once per pair: VU code memory cannot change while this synchronous
+    // run executes (only the thread that runs VIF1 writes it, between runs). Programs translated ahead of time never need it.
     bool useDecodeCache = false;
-    if (codeSize >= 8u)
+    if (!programEnded && codeSize >= 8u)
     {
         const DecodedInstructionPair &firstPair = getDecodedInstructionPairForPc(vuCode, codeSize, memory, 0u);
         useDecodeCache = &firstPair == &m_decodedCodeCache[0];
     }
     const uint32_t cachedCodeLimit = std::min<uint32_t>(codeSize, kMaxDecodedPairs * 8u);
 
-    // A program translated ahead of time takes the place of the interpreter in the first phase (see ps2_vu1_ops.h).
-    const VU1CompiledProgram *compiled = nullptr;
-#if defined(PS2X_VU1_FAST_FMAC)
-    if (useDecodeCache && codeSize == VU1FmacOps::kProgramCodeSize && dataSize == VU1FmacOps::kProgramDataSize)
-        compiled = findCompiledProgram(this, vuCode, m_cachedCodeGeneration);
-#endif
-
     // Before the pipelined-write window the results are stored at issue; inside it they are held back.
-    if (m_cycle < pipelinedWindowStart)
+    if (!programEnded && m_cycle < pipelinedWindowStart)
     {
-#if defined(PS2X_VU1_FAST_FMAC)
-        if (compiled != nullptr)
-        {
-            programEnded = VU1FmacOps::runCompiled(*this, *compiled, vuCode, codeSize, vuData, dataSize, gs, memory,
-                                                   pipelinedWindowStart, pipelinedWindowStart);
-        }
-        else
-#endif
-        {
-            programEnded = runPairs<false>(vuCode, codeSize, vuData, dataSize, gs, memory, useDecodeCache,
-                                           cachedCodeLimit, pipelinedWindowStart, pipelinedWindowStart);
-        }
+        programEnded = runPairs<false>(vuCode, codeSize, vuData, dataSize, gs, memory, useDecodeCache, cachedCodeLimit,
+                                       pipelinedWindowStart, pipelinedWindowStart);
     }
     if (!programEnded && !m_stopRequested && m_cycle < budgetEnd)
     {

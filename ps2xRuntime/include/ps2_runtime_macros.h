@@ -1192,4 +1192,6 @@ static PS2_FORCEINLINE void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i n
             ctx_ptr->r[reg_idx] = (val);   \
     } while (0)
 
+#include "runtime/ps2_vu0_flags.h"
+
 #endif // PS2_RUNTIME_MACROS_H

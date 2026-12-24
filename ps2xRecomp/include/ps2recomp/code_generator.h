@@ -71,6 +71,7 @@ namespace ps2recomp
         bool m_emitInstructionComments = true;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
+        bool m_vu0FlagsRead = false; // the current function reads the VU0 status or MAC flags, so its operations have to leave them
 
         std::string translateInstruction(const Instruction &inst);
         std::string translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint);

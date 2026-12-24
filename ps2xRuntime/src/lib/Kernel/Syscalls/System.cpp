@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "System.h"
 
+bool ps2BullyWidescreenWanted(const uint8_t *rdram); // EeScheduler.cpp
+
 namespace ps2_syscalls
 {
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -111,6 +113,9 @@ namespace ps2_syscalls
             std::lock_guard<std::mutex> lock(g_osd_mutex);
             raw = g_osd_config_raw;
         }
+
+        if (ps2BullyWidescreenWanted(rdram))
+            raw = (raw & ~(0x3u << 1)) | (2u << 1); // screen type 2 = 16:9
 
         *param = raw;
 

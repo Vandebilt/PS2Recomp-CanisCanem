@@ -20,6 +20,7 @@
 #include <optional>
 #include <limits>
 #include <functional>
+#include <iterator>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -2082,7 +2083,8 @@ namespace ps2recomp
 
         // Ghidra exports standalone code blocks (static initializers, thunks, ...) as entry_* labels. Only entry_*
         // blocks nested inside a real function are synthetic wrappers; standalone ones need their own resume
-        // points, otherwise a thread switched out inside a call from them cannot be resumed.
+        // points, otherwise a thread switched out inside a call from them cannot be resumed. The same goes for the
+        // part of a nested block that lies past the end of its function.
         std::vector<std::pair<uint32_t, uint32_t>> ownerRanges;
         for (const auto &function : m_functions)
         {
@@ -2119,7 +2121,8 @@ namespace ps2recomp
                 continue;
             }
 
-            if (isEntryFunctionName(function.name) && nestedInRealFunction(function.start))
+            const bool nestedEntry = isEntryFunctionName(function.name) && nestedInRealFunction(function.start);
+            if (nestedEntry && nestedInRealFunction(function.end - 4u))
             {
                 continue;
             }
@@ -2135,12 +2138,17 @@ namespace ps2recomp
                 m_codeGenerator->collectInternalBranchTargets(function, instructions, &m_functions);
 
             auto &ownerTargets = m_resumeEntryTargetsByOwner[function.start];
-            ownerTargets.insert(ownerTargets.end(),
-                                analysisResult.resumeEntryPoints.begin(),
-                                analysisResult.resumeEntryPoints.end());
-            ownerTargets.insert(ownerTargets.end(),
-                                analysisResult.indirectFallbackEntryPoints.begin(),
-                                analysisResult.indirectFallbackEntryPoints.end());
+            const auto addOwnTargets = [&](const std::unordered_set<uint32_t> &targets)
+            {
+                std::copy_if(targets.begin(), targets.end(), std::back_inserter(ownerTargets),
+                             [&](uint32_t target) { return !nestedEntry || !nestedInRealFunction(target); });
+            };
+            addOwnTargets(analysisResult.resumeEntryPoints);
+            addOwnTargets(analysisResult.indirectFallbackEntryPoints);
+            if (nestedEntry)
+            {
+                continue;
+            }
 
             for (uint32_t target : analysisResult.externalEntryPoints)
             {

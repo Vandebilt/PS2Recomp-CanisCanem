@@ -1,5 +1,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_gpu_renderer.h"
+#include "runtime/ps2_gfx_thread.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -102,6 +104,36 @@ namespace
     std::atomic<uint32_t> s_debugTexaWriteCount{0};
     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+
+    // The GS whose graphics go to a GPU renderer, and that renderer (see gs_gpu_renderer.h).
+    std::atomic<const GS *> g_gpuOwner{nullptr};
+    std::atomic<ps2gs::GpuRenderer *> g_gpuRenderer{nullptr};
+}
+
+namespace ps2gs
+{
+    void AttachGpuRenderer(GS &gs, GpuRenderer *renderer)
+    {
+        ps2gfx::waitIdle();
+        if (!renderer && g_gpuOwner.load(std::memory_order_acquire) != &gs)
+            return;
+        g_gpuOwner.store(nullptr, std::memory_order_release);
+        g_gpuRenderer.store(renderer, std::memory_order_release);
+        if (renderer)
+            g_gpuOwner.store(&gs, std::memory_order_release);
+    }
+
+    GpuRenderer *AttachedGpuRenderer(const GS &gs)
+    {
+        return g_gpuOwner.load(std::memory_order_acquire) == &gs ? g_gpuRenderer.load(std::memory_order_acquire)
+                                                                 : nullptr;
+    }
+
+    void WaitGpuRendererIdle()
+    {
+        if (GpuRenderer *renderer = g_gpuRenderer.load(std::memory_order_acquire))
+            renderer->waitIdle();
+    }
 }
 
 
@@ -113,6 +145,7 @@ GS::GS()
 
 void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 {
+    ps2gfx::waitIdle();
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
@@ -124,7 +157,10 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 
 void GS::reset()
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(*this))
+        gpu->reset();
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
     m_primRegister = {};
@@ -500,6 +536,7 @@ uint32_t GS::getLastDisplayBaseBytes() const
 
 void GS::refreshDisplaySnapshot()
 {
+    ps2gfx::waitIdle();
     snapshotVRAM();
 }
 
@@ -541,6 +578,19 @@ void GS::latchHostPresentationFrame()
     }
 
     PresentationFrame frame{};
+    // The GPU renderer's pictures can be 18 MB: two buffers take turns instead of asking the system for a new one each time.
+    thread_local std::vector<uint8_t> t_spare;
+    if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(*this))
+    {
+        frame.pixels = std::move(t_spare);
+        // Until the first vblank is drawn, keep showing what is already latched.
+        if (!gpu->present(request, !ps2gfx::busy(), frame))
+        {
+            t_spare = std::move(frame.pixels);
+            return;
+        }
+    }
+    else
     {
         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
         if (m_backend)
@@ -559,6 +609,7 @@ void GS::latchHostPresentationFrame()
     const bool usedPreferred = frame.usedPreferred;
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        t_spare = std::move(m_hostPresentationFrame);
         m_hostPresentationFrame = std::move(frame.pixels);
         m_hostPresentationWidth = width;
         m_hostPresentationHeight = height;
@@ -610,7 +661,8 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
     if (outWidth != 0u && outHeight != 0u)
     {
-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+        // Rows are kHostFrameWidth pixels apart; only a GPU renderer's upscaled frames are wider than that.
+        const size_t sourceRowBytes = static_cast<size_t>(std::max(outWidth, kHostFrameWidth)) * 4u;
         for (uint32_t y = 0; y < outHeight; ++y)
         {
             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;
@@ -640,9 +692,16 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+
+    if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(*this))
+    {
+        gpu->gifTransfer(data, sizeBytes);
+        return;
+    }
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
@@ -739,12 +798,20 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16u || !m_backend)
         return false;
 
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
+
+    if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(*this))
+    {
+        gpu->gifTransfer(data, sizeBytes);
+        ++m_nativePackedGIFPacketCount;
+        return true;
+    }
 
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
@@ -784,6 +851,7 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            const uint8_t *data,
                            uint32_t sizeBytes)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
@@ -797,6 +865,17 @@ void GS::uploadImageNativeUnlocked(uint64_t bitbltbuf,
 {
     if (!data || sizeBytes == 0 || !m_backend)
         return;
+
+    if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(*this))
+    {
+        gpu->writeRegister(GS_REG_BITBLTBUF, bitbltbuf);
+        gpu->writeRegister(GS_REG_TRXPOS, trxpos);
+        gpu->writeRegister(GS_REG_TRXREG, trxreg);
+        gpu->writeRegister(GS_REG_TRXDIR, trxdir);
+        gpu->transferData(data, sizeBytes);
+        ++m_nativeImageUploadCount;
+        return;
+    }
 
     writeRegisterUnlocked(GS_REG_BITBLTBUF, bitbltbuf);
     writeRegisterUnlocked(GS_REG_TRXPOS, trxpos);
@@ -1062,7 +1141,15 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    // 0x59-0x5F are not GS registers: the runtime stubs use them to set display registers.
+    ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(*this);
+    if (gpu && (regAddr < 0x59u || regAddr > 0x5Fu))
+    {
+        gpu->writeRegister(regAddr, value);
+        return;
+    }
     writeRegisterUnlocked(regAddr, value);
 }
 
@@ -1617,24 +1704,33 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    // The swap stubs also send the game's clear packet, which draws the same rectangle on the GPU.
+    if (ps2gs::AttachedGpuRenderer(*this))
+        return false;
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(*this))
+        return dst ? gpu->readTransfer(dst, maxBytes) : 0u;
     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
 }
 
 void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 {
+    ps2gfx::waitIdle();
     if (!backend)
         backend = std::make_unique<GSCpuBackend>();
 
@@ -1664,12 +1760,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend ? m_backend->ReadVram(psm, base, bw, x, y) : 0u;
 }
 
 void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
+    ps2gfx::waitIdle();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (m_backend)
         m_backend->WriteVram(psm, base, bw, x, y, value);

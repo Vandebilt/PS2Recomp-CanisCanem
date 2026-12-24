@@ -81,19 +81,7 @@ PS2IopHostAdapter::PS2IopHostAdapter(PS2Runtime &runtime)
 {
 }
 
-PS2IopHostAdapter::~PS2IopHostAdapter()
-{
-    std::lock_guard<std::mutex> lock(m_hostFileMutex);
-    for (auto &[handle, file] : m_hostFiles)
-    {
-        (void)handle;
-        if (file.stream)
-        {
-            std::fclose(file.stream);
-        }
-    }
-    m_hostFiles.clear();
-}
+PS2IopHostAdapter::~PS2IopHostAdapter() = default;
 
 PS2IopHostAdapter::CallScope PS2IopHostAdapter::enterCall(R5900Context *context, uint8_t *rdram)
 {
@@ -309,21 +297,10 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
     }
 
     const std::filesystem::path hostPath{std::string(path)};
-#if defined(_WIN32)
-    std::FILE *stream = ::_wfopen(hostPath.c_str(), L"rb");
-#else
-    std::FILE *stream = std::fopen(hostPath.string().c_str(), "rb");
-#endif
-    if (!stream)
+    uint64_t size = 0u;
+    const uint64_t number = m_readAhead.open(hostPath, size);
+    if (number == 0u)
     {
-        return 0u;
-    }
-
-    std::error_code error;
-    const uint64_t size = std::filesystem::file_size(hostPath, error);
-    if (error)
-    {
-        std::fclose(stream);
         return 0u;
     }
 
@@ -333,7 +310,7 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
     {
         handle = m_nextHostFileHandle++;
     }
-    m_hostFiles.emplace(handle, HostFile{stream, size});
+    m_hostFiles.emplace(handle, HostFile{number, size});
     return handle;
 }
 
@@ -342,7 +319,7 @@ bool PS2IopHostAdapter::hostFileSize(uint64_t handle, uint64_t &size) const
     size = 0u;
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
     const auto it = m_hostFiles.find(handle);
-    if (it == m_hostFiles.end() || !it->second.stream)
+    if (it == m_hostFiles.end())
     {
         return false;
     }
@@ -362,52 +339,24 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(m_hostFileMutex);
-    const auto it = m_hostFiles.find(handle);
-    if (it == m_hostFiles.end() || !it->second.stream)
-    {
-        return false;
-    }
-
-#if defined(_WIN32)
-    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-        _fseeki64(it->second.stream, static_cast<int64_t>(offset), SEEK_SET) != 0)
-#else
-    if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
-        fseeko(it->second.stream, static_cast<off_t>(offset), SEEK_SET) != 0)
-#endif
-    {
-        return false;
-    }
-
-    bytesRead = size == 0u
-                    ? 0u
-                    : std::fread(destination, 1u, size, it->second.stream);
-    if (bytesRead < size && std::ferror(it->second.stream))
-    {
-        std::clearerr(it->second.stream);
-        return false;
-    }
-    return true;
-}
-
-void PS2IopHostAdapter::closeHostFile(uint64_t handle)
-{
-    std::FILE *stream = nullptr;
+    HostFile file;
     {
         std::lock_guard<std::mutex> lock(m_hostFileMutex);
         const auto it = m_hostFiles.find(handle);
         if (it == m_hostFiles.end())
         {
-            return;
+            return false;
         }
-        stream = it->second.stream;
-        m_hostFiles.erase(it);
+        file = it->second;
     }
-    if (stream)
-    {
-        std::fclose(stream);
-    }
+    bytesRead = m_readAhead.read(file.number, offset, destination, size);
+    return bytesRead == size || offset + bytesRead >= file.size; // short in the middle of the file: it cannot be read
+}
+
+void PS2IopHostAdapter::closeHostFile(uint64_t handle)
+{
+    std::lock_guard<std::mutex> lock(m_hostFileMutex);
+    m_hostFiles.erase(handle);
 }
 
 int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &request)

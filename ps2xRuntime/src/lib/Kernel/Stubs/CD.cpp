@@ -518,23 +518,25 @@ namespace ps2_stubs
             return;
         }
 
-        std::time_t now = std::time(nullptr);
-        std::tm localTm{};
+        // The clock of every console keeps the time of Japan. A game that shows it takes the nine hours off again and adds its own
+        // time zone (sceScfGetLocalTimefromRTC).
+        const std::time_t now = std::time(nullptr) + 9 * 60 * 60;
+        std::tm japan{};
 #ifdef _WIN32
-        localtime_s(&localTm, &now);
+        gmtime_s(&japan, &now);
 #else
-        localtime_r(&now, &localTm);
+        gmtime_r(&now, &japan);
 #endif
 
         // sceCdCLOCK format (BCD fields).
         clockData[0] = 0;
-        clockData[1] = toBcd(static_cast<uint32_t>(localTm.tm_sec));
-        clockData[2] = toBcd(static_cast<uint32_t>(localTm.tm_min));
-        clockData[3] = toBcd(static_cast<uint32_t>(localTm.tm_hour));
+        clockData[1] = toBcd(static_cast<uint32_t>(japan.tm_sec));
+        clockData[2] = toBcd(static_cast<uint32_t>(japan.tm_min));
+        clockData[3] = toBcd(static_cast<uint32_t>(japan.tm_hour));
         clockData[4] = 0;
-        clockData[5] = toBcd(static_cast<uint32_t>(localTm.tm_mday));
-        clockData[6] = toBcd(static_cast<uint32_t>(localTm.tm_mon + 1));
-        clockData[7] = toBcd(static_cast<uint32_t>((localTm.tm_year + 1900) % 100));
+        clockData[5] = toBcd(static_cast<uint32_t>(japan.tm_mday));
+        clockData[6] = toBcd(static_cast<uint32_t>(japan.tm_mon + 1));
+        clockData[7] = toBcd(static_cast<uint32_t>((japan.tm_year + 1900) % 100));
         setReturnS32(ctx, 1);
     }
 

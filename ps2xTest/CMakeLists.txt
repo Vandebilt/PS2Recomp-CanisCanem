@@ -29,15 +29,26 @@ add_library(ps2_test_lib STATIC
     src/ps2_runtime_kernel_tests.cpp
     src/ps2_runtime_interrupt_tests.cpp
     src/ps2_memory_tests.cpp
+    src/ps2_gfx_thread_tests.cpp
+    src/ps2_frame_rate_tests.cpp
     src/ps2_vu1_tests.cpp
     src/ps2_vu_tests.cpp
     src/ps2_gs_tests.cpp
+    src/ps2_gs_gpu_tests.cpp
     src/ps2_iop_tests.cpp
     src/ps2_sif_rpc_tests.cpp
     src/ps2_sif_dma_tests.cpp
     src/ps2_recompiler_tests.cpp
     src/ps2_runtime_expansion_tests.cpp
     src/ps2_float_semantics_tests.cpp
+    src/ps2_ee_fast_tests.cpp
+    src/ps2_keyboard_mouse_tests.cpp
+    src/ps2_host_settings_tests.cpp
+    src/ps2_read_ahead_tests.cpp
+    src/ps2_ee_check_tests.cpp
+    src/ps2_key_bindings_tests.cpp
+    src/ps2_host_texts_tests.cpp
+    src/ps2_shader_cache_tests.cpp
     src/ps2_audio_stream_tests.cpp
 )
 
@@ -59,6 +70,54 @@ target_link_libraries(ps2_test_lib PRIVATE
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(ps2_test_lib PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# The GPU renderer's tests, in builds that have it (see ps2xRuntime/cmake/ParallelGs.cmake).
+if(PS2X_PARALLEL_GS_DIR)
+    set_source_files_properties(src/ps2_gs_gpu_tests.cpp PROPERTIES COMPILE_DEFINITIONS PS2X_HAS_PARALLEL_GS=1)
+endif()
+
+# Random VU1 microprograms and their translation, for the tests of the translator (without Python they are left out).
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    set(PS2X_VU1_GENERATOR "${CMAKE_SOURCE_DIR}/ps2xRuntime/tools/vu1gen.py")
+    set(PS2X_VU1_RANDOM_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/vu1_random_programs.cpp")
+    add_custom_command(
+        OUTPUT "${PS2X_VU1_RANDOM_SOURCE}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PS2X_VU1_GENERATOR}" --random 1 32 "${PS2X_VU1_RANDOM_SOURCE}"
+        DEPENDS "${PS2X_VU1_GENERATOR}"
+        COMMENT "Translating random VU1 microprograms"
+        VERBATIM
+    )
+    target_sources(ps2_test_lib PRIVATE "${PS2X_VU1_RANDOM_SOURCE}")
+    set_source_files_properties("${PS2X_VU1_RANDOM_SOURCE}" PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu")
+    if(NOT MSVC)
+        set_property(SOURCE "${PS2X_VU1_RANDOM_SOURCE}" APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
+    set_source_files_properties(src/ps2_vu1_tests.cpp PROPERTIES COMPILE_DEFINITIONS PS2X_VU1_RANDOM_PROGRAMS=1)
+
+    # Random guest functions as the recompiler writes them, and their fast twins, for the tests of that translator.
+    set(PS2X_EE_TWIN_TOOL "${CMAKE_SOURCE_DIR}/ps2xRuntime/tools/eefast.py")
+    set(PS2X_EE_TWIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/ee_twins")
+    set(PS2X_EE_TWIN_SOURCES "${PS2X_EE_TWIN_DIR}/ee_twin_originals.cpp" "${PS2X_EE_TWIN_DIR}/ee_fast_0.cpp" "${PS2X_EE_TWIN_DIR}/ee_fast_register.cpp")
+    add_executable(ps2x_ee_twin_functions src/ee_twin_functions.cpp)
+    target_include_directories(ps2x_ee_twin_functions PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRecomp/include)
+    target_link_libraries(ps2x_ee_twin_functions PRIVATE ps2_recomp_lib)
+    add_custom_command(
+        OUTPUT ${PS2X_EE_TWIN_SOURCES}
+        COMMAND ps2x_ee_twin_functions 1 80 "${PS2X_EE_TWIN_DIR}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PS2X_EE_TWIN_TOOL}" --runner "${PS2X_EE_TWIN_DIR}" --gp 0x220000
+                --functions "${PS2X_EE_TWIN_DIR}/functions.txt" --unknown --out "${PS2X_EE_TWIN_DIR}" --files 1
+        DEPENDS ps2x_ee_twin_functions "${PS2X_EE_TWIN_TOOL}"
+        COMMENT "Recompiling random guest functions and writing their fast twins"
+        VERBATIM
+    )
+    target_sources(ps2_test_lib PRIVATE ${PS2X_EE_TWIN_SOURCES})
+    set_source_files_properties(${PS2X_EE_TWIN_SOURCES} PROPERTIES
+        INCLUDE_DIRECTORIES "${PS2X_EE_TWIN_DIR}"
+        COMPILE_DEFINITIONS PS2X_EE_FAST_TEST=1)
+    set_source_files_properties(src/ps2_ee_fast_tests.cpp PROPERTIES COMPILE_DEFINITIONS PS2X_EE_RANDOM_TWINS=1)
 endif()
 
 add_executable(ps2x_tests

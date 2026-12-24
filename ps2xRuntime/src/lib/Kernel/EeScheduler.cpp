@@ -1,9 +1,14 @@
+#include "runtime/ee_fast_registry.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_frame_rate.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 #include "GuestSwitch.h"
+#include "PreciseWait.h"
 #include "VBlankPacing.h"
+#include "runtime/ps2_scene_camera.h"
+#include "runtime/ps2_host_options.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,24 +23,41 @@
 // recompiled functions (see ps2xRuntime/tools/bully_widescreen_patch.py). Off with PS2X_ASPECT=4:3.
 std::atomic<bool> g_ps2WideCapable{false}; // read by the presenter in ps2_runtime.cpp
 
-static void applyBullyWidescreenData(uint8_t *rdram)
+static bool bullyWidescreenEnabled()
 {
     static const bool enabled = []
     {
         const char *mode = std::getenv("PS2X_ASPECT");
         return !(mode != nullptr && std::strcmp(mode, "4:3") == 0);
     }();
+    return enabled;
+}
+
+// Bully (SLUS-21269) is recognised by three instruction words of its code image, the ones the widescreen patch rewrites.
+static bool looksLikeBully(const uint8_t *rdram)
+{
+    uint32_t luiAt = 0u, luiV0 = 0u, lbu = 0u;
+    std::memcpy(&luiAt, rdram + 0x22280Cu, 4);
+    std::memcpy(&luiV0, rdram + 0x1D4CF4u, 4);
+    std::memcpy(&lbu, rdram + 0x47163Cu, 4);
+    return (luiAt & 0xFFFF0000u) == 0x3C010000u && (luiV0 & 0xFFFF0000u) == 0x3C020000u && lbu == 0x9063702Eu;
+}
+
+// GetOsdConfigParam asks this: Bully reads the console's screen type once at start up and only runs its widescreen
+// mode (the one the patch below widens) when the console says 16:9, so the runtime says so for Bully. PS2X_ASPECT=4:3
+// leaves the console at 4:3.
+bool ps2BullyWidescreenWanted(const uint8_t *rdram)
+{
+    return rdram != nullptr && bullyWidescreenEnabled() && looksLikeBully(rdram);
+}
+
+static void applyBullyWidescreenData(uint8_t *rdram)
+{
     static int detected = -1;
-    if (!enabled || rdram == nullptr)
+    if (!bullyWidescreenEnabled() || rdram == nullptr)
         return;
     if (detected < 0)
-    {
-        uint32_t luiAt = 0u, luiV0 = 0u, lbu = 0u;
-        std::memcpy(&luiAt, rdram + 0x22280Cu, 4);
-        std::memcpy(&luiV0, rdram + 0x1D4CF4u, 4);
-        std::memcpy(&lbu, rdram + 0x47163Cu, 4);
-        detected = ((luiAt & 0xFFFF0000u) == 0x3C010000u && (luiV0 & 0xFFFF0000u) == 0x3C020000u && lbu == 0x9063702Eu) ? 1 : 0;
-    }
+        detected = looksLikeBully(rdram) ? 1 : 0;
     if (detected != 1)
         return;
     g_ps2WideCapable.store(true, std::memory_order_relaxed);
@@ -96,6 +118,21 @@ namespace
     constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+
+    // From one vblank to the next at the rate in force (ps2_host::refreshRate).
+    uint64_t vblankPeriodCycles()
+    {
+        return kVBlankPeriodCycles * 60u / ps2_host::refreshRate.load(std::memory_order_relaxed);
+    }
+    std::chrono::nanoseconds vblankPeriod()
+    {
+        return std::chrono::nanoseconds(kVBlankPeriod) * 60 / ps2_host::refreshRate.load(std::memory_order_relaxed);
+    }
+
+    // The next vblank, for the clock that follows the host's (ps2_host::realTimeClock). Only the executor touches them.
+    uint64_t g_nextVBlankCycle = 0u;
+    std::chrono::steady_clock::time_point g_nextVBlankHost{};
+    uint32_t g_realTimeChecks = 0u;
 
     template <typename Map>
     int allocatePositiveId(int &nextId, const Map &objects)
@@ -194,9 +231,9 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
-                  EeEvent{EeEventType::VBlankStart, 0, 0});
+    g_nextVBlankCycle = m_eeCycle + kVBlankPeriodCycles;
+    g_nextVBlankHost = std::chrono::steady_clock::now() + kVBlankPeriod;
+    scheduleEvent(g_nextVBlankCycle, g_nextVBlankHost, EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
 
@@ -350,6 +387,7 @@ void EeScheduler::run()
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
             function(m_rdram, &context, &m_runtime);
+            ee_hold::g_left = false; // nobody waits for it
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -418,21 +456,32 @@ void EeScheduler::postEvent(EeEvent event)
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
     advanceGuestCycles(cycles);
+    // Some twenty thousand of these a vblank: looking at the host's clock in one of sixteen is plenty.
+    if ((++g_realTimeChecks & 15u) == 0u && ps2_host::realTimeClock.load(std::memory_order_relaxed))
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const int64_t sinceMovie = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count() -
+                                   ps2_host::movieSeen.load(std::memory_order_relaxed);
+        const uint64_t due = sinceMovie < 1000000000ll ? m_eeCycle : ee_pacing::realTimeCycle(m_eeCycle, g_nextVBlankCycle, g_nextVBlankHost, now);
+        // In steps, so that the timers and the IOP go through all of it as if the guest had spent it.
+        while (m_eeCycle < due)
+        {
+            advanceGuestCycles(static_cast<uint32_t>(std::min<uint64_t>(due - m_eeCycle, kIopBatchEeCycles)));
+            flushIopCycles();
+        }
+    }
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
     {
         flushIopCycles();
-    }
-
-    if (m_checkpointPending.load(std::memory_order_acquire) ||
-        m_stopRequested.load(std::memory_order_acquire))
-    {
-        return true;
     }
 
     const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
         m_checkpointPending.store(true, std::memory_order_release);
+    }
+    if ((m_checkpointPending.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire)) && !serviceInPlace())
+    {
         return true;
     }
 
@@ -451,6 +500,111 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 
     renewTimeSlice();
     return false;
+}
+
+// A guest function that reaches a checkpoint with something due used to return, and so did every function that had called it, so
+// that the scheduler could look into it: each of them then went on from its middle, called by nobody, until it was done. An
+// interrupt handler does not need any of that. It runs here, on top of the code it interrupts, as on the console.
+// PS2X_EE_INPLACE=0 goes back to unwinding.
+bool EeScheduler::serviceInPlace()
+{
+    static const bool s_enabled = []
+    {
+        const char *text = std::getenv("PS2X_EE_INPLACE");
+        return !(text != nullptr && text[0] == '0');
+    }();
+    GuestThread *const running = currentThread();
+    if (!s_enabled || running == nullptr || !running->invocations.empty() || m_rescheduleRequested ||
+        !m_guestExecuting.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+    const int self = m_currentThreadId;
+    const uint64_t unwindRequests = ee_switch::t_unwindRequests;
+    const auto takenAway = [this, self]() { return m_currentThreadId != self || m_stopRequested.load(std::memory_order_acquire); };
+    for (int round = 0; round < 16 && m_checkpointPending.load(std::memory_order_acquire); ++round)
+    {
+        m_guestExecuting.store(false, std::memory_order_release);
+        processPendingEvents();
+        m_guestExecuting.store(true, std::memory_order_release);
+        while (!takenAway() && !m_pendingInvocations.empty())
+        {
+            GuestInvocation &next = m_pendingInvocations.front();
+            if (next.onComplete)
+            {
+                // It may change the registers of the interrupted code, which a fast twin has in variables.
+                return false;
+            }
+            if (getRegU32(&next.context, 29) == 0u)
+            {
+                SET_GPR_U32(&next.context, 29, invocationStackTop());
+            }
+            running->invocations.push_back(std::move(next));
+            m_pendingInvocations.pop_front();
+            if (!runInvocationInPlace(*running))
+            {
+                return false; // the scheduler finishes it when it comes back to this thread
+            }
+            if (m_pendingInvocations.empty() && !takenAway())
+            {
+                // Nothing else was waiting for this checkpoint unless somebody says so again.
+                m_guestExecuting.store(false, std::memory_order_release);
+                processPendingEvents();
+                m_guestExecuting.store(true, std::memory_order_release);
+            }
+        }
+        if (takenAway())
+        {
+            return false;
+        }
+    }
+    if (m_checkpointPending.load(std::memory_order_acquire) || m_stopRequested.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    ee_switch::t_unwindRequests = unwindRequests; // whatever was cut short, it was not the interrupted code
+    return true;
+}
+
+// Runs the newest invocation of the running thread to its end. False when the thread lost its turn before.
+bool EeScheduler::runInvocationInPlace(GuestThread &owner)
+{
+    const int self = owner.id;
+    for (;;)
+    {
+        GuestInvocation &invocation = owner.invocations.back();
+        R5900Context &context = invocation.context;
+        if (context.pc == 0u || !m_runtime.hasFunction(context.pc))
+        {
+            break;
+        }
+        const PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+        m_insideInterrupt = invocation.kind == GuestInvocationKind::Interrupt;
+        try
+        {
+            function(m_rdram, &context, &m_runtime);
+            ee_hold::g_left = false; // nobody waits for it
+        }
+        catch (const EeDispatcherTransfer &)
+        {
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "[EeScheduler] an interrupt handler failed: " << error.what() << std::endl;
+            requestStop();
+        }
+        m_insideInterrupt = false;
+        ee_switch::t_deferred = false;
+        m_guestExecuting.store(false, std::memory_order_release);
+        processPendingEvents();
+        m_guestExecuting.store(true, std::memory_order_release);
+        if (m_currentThreadId != self || m_stopRequested.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+    }
+    owner.invocations.pop_back();
+    return true;
 }
 
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
@@ -866,7 +1020,10 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
             // (flushing the timer and IOP batches on the way, as every checkpoint does). Only when that finds an event,
             // timer interrupt, deadline or stop request due does the regular path below hand over to the dispatcher.
             renewTimeSlice();
-            if (tryQuickCheckpoint(kGuestDispatchCycles) || !checkpointDue(kGuestDispatchCycles))
+            const bool executing = m_guestExecuting.exchange(false, std::memory_order_acq_rel); // so that nothing is handled in the middle of this call
+            const bool goOn = tryQuickCheckpoint(kGuestDispatchCycles) || !checkpointDue(kGuestDispatchCycles);
+            m_guestExecuting.store(executing, std::memory_order_release);
+            if (goOn)
             {
                 return KE_OK;
             }
@@ -1870,6 +2027,14 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // The dispatcher comes here around every guest function it runs and hardly ever finds anything. Whoever queues an event raises
+    // the checkpoint flag, and deadlines and timers have their own marks, so there is no need to take the lock to know.
+    const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u && (nextDeadline == 0u || m_eeCycle < nextDeadline))
+    {
+        applyPendingPreemption();
+        return;
+    }
     processDueDeadlines();
     flushEeTimers();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
@@ -1934,7 +2099,7 @@ void EeScheduler::processDueDeadlines()
             const auto now = std::chrono::steady_clock::now();
             if (now < pacingDeadline)
             {
-                m_eventCv.wait_until(lock, pacingDeadline, [this]()
+                ee_pacing::waitUntil(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
@@ -1989,9 +2154,13 @@ void EeScheduler::processDueDeadlines()
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
-                              EeEvent{EeEventType::VBlankStart, 0, 0});
+                ps2_host::refreshRate.store(ps2_host::refreshFor(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
+                                                                 ps2_host::pictureSeen.load(std::memory_order_relaxed), ps2_host::movieSeen.load(std::memory_order_relaxed),
+                                                                 ps2_host::refreshWanted.load(std::memory_order_relaxed)),
+                                            std::memory_order_relaxed);
+                g_nextVBlankCycle = scheduled.deadlineCycle + vblankPeriodCycles();
+                g_nextVBlankHost = hostBase + vblankPeriod();
+                scheduleEvent(g_nextVBlankCycle, g_nextVBlankHost, EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
         }
@@ -2007,7 +2176,21 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        {
+            const int64_t sinceMovie = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() -
+                                       ps2_host::movieSeen.load(std::memory_order_relaxed);
+            ps2_host::eeSpeed.store(sinceMovie < 1000000000ll ? 0u : ps2_host::eeSpeedWanted.load(std::memory_order_relaxed) +
+                                                                          ps2_host::extraEeSpeed(ps2_host::refreshRate.load(std::memory_order_relaxed)),
+                                    std::memory_order_relaxed);
+        }
         applyBullyWidescreenData(m_rdram);
+        {
+            // The pages the display circuits show: a game that puts up a new picture flips them.
+            const auto &gs = m_runtime.memory().gs();
+            const uint32_t pages = static_cast<uint32_t>(gs.dispfb1 & 0x1FFu) | (static_cast<uint32_t>(gs.dispfb2 & 0x1FFu) << 16u);
+            ps2perf::frameRate().onVblank(pages);
+            ps2_host::sceneCameras().onVblank(m_vsyncTick, pages);
+        }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -2177,7 +2360,7 @@ void EeScheduler::waitForEvent()
         }
     }
 
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+    const bool signaled = ee_pacing::waitUntil(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });
     if (!signaled)
@@ -2223,7 +2406,7 @@ void EeScheduler::updateNextDeadline()
                                          }
                                          return left.sequence < right.sequence;
                                      });
-    m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_release);
+    m_nextDeadlineCycle.store(std::max<uint64_t>(it->deadlineCycle, 1u), std::memory_order_release); // 0 means none
 }
 
 bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const

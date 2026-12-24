@@ -27,4 +27,19 @@ namespace ee_pacing
         const auto earliest = now - kMaxVBlankLag;
         return scheduledHostDeadline < earliest ? earliest : scheduledHostDeadline;
     }
+
+    // How late a vblank may come. A picture that takes a little longer than the others is not lost for that: the guest does not
+    // notice, every picture lasts the same for it, and the next ones, which are shorter, make up for the time. Only a host that
+    // falls further behind than this is too slow for the scene.
+    constexpr auto kLateAllowed = std::chrono::milliseconds(20);
+
+    // Where the EE clock should be by now for the next vblank (at `vblankCycle`, due at `vblankHost`) to come on time, or nearly so
+    // (see kLateAllowed). A guest that is on time keeps its own count, whatever the host's clock says in between (Bully's opening
+    // videos stop if it is touched); one that the host cannot run fast enough gets the vblank anyway, and so sees the time its work
+    // really took.
+    inline uint64_t realTimeCycle(uint64_t cycle, uint64_t vblankCycle, std::chrono::steady_clock::time_point vblankHost,
+                                  std::chrono::steady_clock::time_point now)
+    {
+        return now < vblankHost + kLateAllowed || cycle > vblankCycle ? cycle : vblankCycle;
+    }
 }

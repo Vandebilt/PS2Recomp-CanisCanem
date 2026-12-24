@@ -1,0 +1,180 @@
+Two changes to paraLLEl-GS (e687f14, LGPL-3.0+), on top of parallel-gs-full-scanout.patch:
+
+- Letters and icons (small flat shapes with a filtered texture of 16 colours) are drawn with every sample and with clean
+  outlines, instead of at the native rate. See sample_outlined() in ubershader.comp.
+- A blend that gives back the colour that was there, with nothing else to write, draws nothing. Bully lays two of those over
+  the whole screen in every picture.
+
+Apply it in the parallel-gs folder with `patch -p1`, then compile the two compute shaders into gs/shaders/letters_spirv.inc (two
+uint32_t arrays, ubershader_spirv and triangle_setup_spirv) with
+  glslc --target-env=vulkan1.1 -O -DFEEDBACK_COLOR=0 -DFEEDBACK_DEPTH=0 -I gs/shaders -I Granite/assets/shaders/inc gs/shaders/<name>.comp
+
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -2577,6 +2577,19 @@
+ 		return;
+ 	}
+ 
++	// A blend can give back the color that was there, like Cs * FIX + Cd with FIX at zero: games fade their full-screen
++	// effects out that way and go on drawing them. With nothing else to write there is nothing to draw.
++	{
++		const auto &alpha = ctx.alpha.desc;
++		const uint32_t fb_psm = uint32_t(ctx.frame.desc.PSM);
++		const bool keeps_color = registers.prim.desc.ABE && !registers.prim.desc.enables_aa1() && uint32_t(registers.pabe.desc.PABE) == 0 &&
++		                         uint32_t(alpha.D) == 1 &&
++		                         (uint32_t(alpha.A) == uint32_t(alpha.B) || (uint32_t(alpha.C) == 2 && uint32_t(alpha.FIX) == 0));
++		const bool keeps_alpha = fb_psm == PSMCT24 || (fb_psm == PSMCT32 && (uint32_t(ctx.frame.desc.FBMSK) >> 24) == 0xff);
++		if (keeps_color && keeps_alpha && uint32_t(ctx.zbuf.desc.ZMSK) != 0)
++			return;
++	}
++
+ 	bool is_parallelogram_candidate = false;
+ 	if (num_vertices == 3)
+ 	{
+@@ -2693,12 +2706,25 @@
+ 	prim_attr.alpha = (ctx.alpha.desc.FIX << ALPHA_AFIX_OFFSET) |
+ 	                  (ctx.test.desc.AREF << ALPHA_AREF_OFFSET);
+ 
++	// What is drawn flat, small and with a filtered texture of 16 colours is a letter or an icon.
++	if (sampling_rate_y_log2 != 0 && prim.desc.TME && prim.desc.FST && num_vertices != 1 && !is_line &&
++	    ctx.tex1.desc.MMAG == TEX1Bits::LINEAR && uint32_t(ctx.tex1.desc.MXL) == 0 &&
++	    (uint32_t(ctx.tex0.desc.PSM) == PSMT4 || uint32_t(ctx.tex0.desc.PSM) == PSMT4HL || uint32_t(ctx.tex0.desc.PSM) == PSMT4HH) &&
++	    bb.z - bb.x < 48 && bb.w - bb.y < 48 &&
++	    (prim_attr.tex & (TEX_PER_SAMPLE_BIT | TEX_SAMPLE_MAPPING_BIT)) == 0)
++	{
++		prim_attr.tex |= TEX_OUTLINED_BIT;
++	}
++
+ 	if (quad)
+ 	{
+ 		prim_attr.state |= 1u << STATE_BIT_PARALLELOGRAM;
+ 		prim_attr.state |= 1u << STATE_BIT_SPRITE;
+-		prim_attr.state |= 1u << STATE_BIT_SNAP_RASTER;
+-		prim_attr.state |= 1u << STATE_BIT_SNAP_ATTRIBUTE;
++		if ((prim_attr.tex & TEX_OUTLINED_BIT) == 0)
++		{
++			prim_attr.state |= 1u << STATE_BIT_SNAP_RASTER;
++			prim_attr.state |= 1u << STATE_BIT_SNAP_ATTRIBUTE;
++		}
+ 		prim_attr.state &= ~(1u << STATE_BIT_MULTISAMPLE);
+ 	}
+ 	else if (is_line)
+--- a/gs/shaders/data_structures.h
++++ b/gs/shaders/data_structures.h
+@@ -251,6 +251,8 @@
+ CONSTEXPR int TEX_PER_SAMPLE_BIT = 1 << 24;
+ CONSTEXPR int TEX_SAMPLE_MAPPING_BIT = 1 << 25;
+ CONSTEXPR int TEX_SAMPLE_RESOLVED_BIT = 1 << 26;
++// Letters and icons: small flat shapes with a filtered texture of 16 colours. See sample_outlined() in ubershader.comp.
++CONSTEXPR int TEX_OUTLINED_BIT = 1 << 27;
+ /////
+ 
+ // PrimitiveAttribute::tex2
+--- a/gs/shaders/triangle_setup.comp
++++ b/gs/shaders/triangle_setup.comp
+@@ -830,6 +830,9 @@
+             should_interpolate_per_sample = distqf.z != 0.0 || djstqf.z != 0.0;
+         if (!should_interpolate_per_sample)
+             should_interpolate_per_sample = za != zb || zb != zc;
++        // Letters have more to show than the native rate lets through.
++        if (!should_interpolate_per_sample)
++            should_interpolate_per_sample = (primitive_attr.data[index].tex & TEX_OUTLINED_BIT) != 0;
+ 
+         if (!should_interpolate_per_sample)
+         {
+--- a/gs/shaders/ubershader.comp
++++ b/gs/shaders/ubershader.comp
+@@ -1039,6 +1039,51 @@
+ 	return vec4(color);
+ }
+ 
++// A letter is some twenty texels tall. Enlarged, a linear filter makes a blur of it and the nearest texel a staircase. Here every
++// point takes the colour that has the most support among the texels around it, which leaves clean outlines at any size.
++// `texel` is in texels of the texture; the rest is as in sample_texture.
++vec4 sample_outlined(uint tex_index, vec2 texel, vec4 size, vec4 region, vec2 bias, bool clamp_s, bool clamp_t)
++{
++	vec2 base = floor(texel - 0.5) + 0.5;
++	vec2 part = texel - base;
++	vec4 color[16];
++	float weight[16];
++	float total = 0.0;
++
++	for (int i = 0; i < 16; i++)
++	{
++		vec2 offset = vec2(ivec2(i & 3, i >> 2) - 1);
++		vec2 at = base + offset;
++		if (clamp_s)
++			at.x = texture_clamp(at.x, region.xz, 0.0);
++		if (clamp_t)
++			at.y = texture_clamp(at.y, region.yw, 0.0);
++		color[i] = textureLod(sampler2D(bindless_textures[tex_index], nearest_sampler), at * size.zw + bias, 0.0);
++		vec2 away = part - offset;
++		weight[i] = exp(dot(away, away) * -1.389);
++		total += weight[i];
++	}
++
++	vec4 sum = vec4(0.0);
++	float votes = 0.0;
++	for (int i = 0; i < 16; i++)
++	{
++		float support = 0.0;
++		for (int j = 0; j < 16; j++)
++		{
++			vec4 apart = color[i] - color[j];
++			apart.a *= 2.0; // 0x80 is opaque
++			support += weight[j] * exp(dot(apart, apart) * -50.0);
++		}
++		support /= total;
++		support *= support * support;
++		float vote = weight[i] * support * support;
++		sum += color[i] * vote;
++		votes += vote;
++	}
++	return sum / votes;
++}
++
+ vec4 sample_texture(uint tex_word, uint filtering, vec2 uv, float q, bool perspective)
+ {
+ 	uint tex_index = bitfieldExtract(tex_word, TEX_TEXTURE_INDEX_OFFSET, TEX_TEXTURE_INDEX_BITS);
+@@ -1135,6 +1180,7 @@
+ 	vec2 inv_scale_1 = ldexp(size.zw, ivec2(LOD_1));
+ 
+     vec2 uv_1 = uv * scale_1;
++	const vec2 plain_uv = uv_1;
+ 
+ 	// Want a soft-floor here, not round behavior.
+ 	const float UV_EPSILON_PRE_SNAP = 1.0 / 64.0;
+@@ -1219,6 +1265,9 @@
+ 		// We likely need a more principled approach that is actually HW accurate in fixed point.
+ 		uv_1 = (floor(uv_1 * 16.0 + UV_EPSILON_PRE_SNAP) + UV_EPSILON_POST_SNAP) * inv_scale_1 * 0.0625 + bias;
+ 
++		if (SUPER_SAMPLE && (tex_word & TEX_OUTLINED_BIT) != 0)
++			return roundEven(255.0 * sample_outlined(tex_index, plain_uv, size, region_coords, bias, sampler_clamp_s, sampler_clamp_t));
++
+ 		// The sampler may be divergent if we have MMIN != MMAG. Most likely it will not.
+ 		// With newer Vulkan spec clarification, we don't need nonuniformEXT here as long as it's subgroup uniform :)
+ 		if (sampler_index != 0)
+--- a/gs/shaders/slangmosh.hpp
++++ b/gs/shaders/slangmosh.hpp
+@@ -11,6 +11,7 @@
+ namespace ParallelGS
+ {
+ #include "sample_circuit_spirv.inc"
++#include "letters_spirv.inc"
+ static const uint32_t spirv_bank[] =
+ {
+ 	0x07230203u, 0x00010300u, 0x000d000bu, 0x00000af4u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+@@ -19690,11 +19691,11 @@
+ 	layout.unserialize(reflection_bank + 1392, 348);
+ 	this->vram_copy = device.request_program(spirv_bank + 20119, 65036, &layout);
+ 	layout.unserialize(reflection_bank + 1740, 348);
+-	this->triangle_setup = device.request_program(spirv_bank + 36378, 35560, &layout);
++	this->triangle_setup = device.request_program(triangle_setup_spirv, sizeof(triangle_setup_spirv), &layout);
+ 	layout.unserialize(reflection_bank + 2088, 348);
+ 	this->single_sample_heuristic = device.request_program(spirv_bank + 45268, 13492, &layout);
+ 	layout.unserialize(reflection_bank + 2436, 348);
+-	this->ubershader[0][0] = device.request_program(spirv_bank + 48641, 85380, &layout);
++	this->ubershader[0][0] = device.request_program(ubershader_spirv, sizeof(ubershader_spirv), &layout);
+ 	layout.unserialize(reflection_bank + 2784, 348);
+ 	this->ubershader[1][0] = device.request_program(spirv_bank + 69986, 90448, &layout);
+ 	layout.unserialize(reflection_bank + 3132, 348);

@@ -211,6 +211,65 @@ void register_ps2_float_semantics_tests()
             t.Equals(laneBits(flushed, 3), bitsOf(0.5f), "lane 3: 1 * 0.5 should be 0.5");
         });
 
+        tc.Run("VU0 macro operations leave the MAC and status flags of the hardware", [](TestCase &t)
+        {
+            static R5900Context context;
+            R5900Context *ctx = &context;
+            // MAC: O xyzw | U xyzw | S xyzw | Z xyzw. Status: Z S U O in bits 0-3, their sticky copies in bits 6-9.
+            // x = 2, y = -3, z = 0; w is not in DEST, so what it holds does not count.
+            PS2_VSUB_FLAGS(ctx, 0xEu, _mm_set_ps(-7.0f, 2.0f, 1.0f, 5.0f), _mm_set_ps(0.0f, 2.0f, 4.0f, 3.0f));
+            t.Equals(ctx->vu0_mac_flags, 0x0042u, "a negative y and a zero z");
+            t.Equals(static_cast<uint32_t>(ctx->vu0_status), 0x00C3u, "Z and S, with their sticky copies");
+
+            const __m128 sum = PS2_VADD_FLAGS(ctx, 0xFu, _mm_set1_ps(1.0f), _mm_set1_ps(2.0f));
+            t.Equals(laneBits(sum, 3), bitsOf(3.0f), "the result is the one of the plain operation");
+            t.Equals(ctx->vu0_mac_flags, 0u, "positive results clear the MAC flags");
+            t.Equals(static_cast<uint32_t>(ctx->vu0_status), 0x00C0u, "the sticky flags stay");
+
+            ctx->vu0_status |= 0x3u;
+            PS2_VU0_WRITE_STATUS(ctx, 0u);
+            t.Equals(static_cast<uint32_t>(ctx->vu0_status), 0x0003u, "CTC2 only reaches the sticky flags");
+
+            ctx->vu0_status = 0u;
+            PS2_VMUL_FLAGS(ctx, 0x8u, _mm_set1_ps(floatOf(0x7F000000u)), _mm_set1_ps(4.0f));
+            t.Equals(ctx->vu0_mac_flags, 0x8000u, "2^127 * 4 overflows in x");
+            t.Equals(static_cast<uint32_t>(ctx->vu0_status), 0x0208u, "O and its sticky copy");
+
+            ctx->vu0_status = 0u;
+            PS2_VMUL_FLAGS(ctx, 0x1u, _mm_set1_ps(floatOf(0x00800000u)), _mm_set1_ps(0.5f));
+            t.Equals(ctx->vu0_mac_flags, 0x0101u, "2^-126 * 0.5 underflows to zero in w");
+            PS2_VMUL_FLAGS(ctx, 0x1u, _mm_set1_ps(floatOf(0x00800000u)), _mm_set1_ps(floatOf(0x80800000u)));
+            t.Equals(ctx->vu0_mac_flags, 0x0111u, "a product too small for the host to show underflows as well, with its sign");
+            PS2_VMUL_FLAGS(ctx, 0x1u, _mm_set1_ps(0.0f), _mm_set1_ps(5.0f));
+            t.Equals(ctx->vu0_mac_flags, 0x0001u, "0 * 5 is a zero, not an underflow");
+        });
+
+        tc.Run("functions that read the VU0 flags get them from the operations before", [](TestCase &t)
+        {
+            // The test of a sphere against a box in Bully: two subtractions whose results go nowhere, then CFC2.
+            const uint32_t words[] = {0x48C08000u, 0x4BC2202Cu, 0x4A0002FFu, 0x48488000u, 0x03E00008u, 0x00000000u}; // ctc2 $0,$vi16; vsub.xyz vf0,vf4,vf2; vnop; cfc2 $t0,$vi16; jr $ra; nop
+            const auto generate = [&](bool reads)
+            {
+                R5900Decoder decoder;
+                std::vector<Instruction> instructions;
+                for (uint32_t i = 0u; i < 6u; ++i)
+                    instructions.push_back(decoder.decodeInstruction(0x100000u + i * 4u, i == 3u && !reads ? 0u : words[i]));
+                Function function{};
+                function.name = "flags";
+                function.start = 0x100000u;
+                function.end = 0x100018u;
+                function.isRecompiled = true;
+                CodeGenerator generator({}, {});
+                return generator.generateFunction(function, instructions, false);
+            };
+            const std::string with = generate(true), without = generate(false);
+            t.IsTrue(with.find("__m128 res = PS2_VSUB_FLAGS(ctx, 14u, ctx->vu0_vf[4], ctx->vu0_vf[2])") != std::string::npos,
+                     "the subtraction should leave its flags for the CFC2");
+            t.IsTrue(with.find("PS2_VU0_WRITE_STATUS(ctx, GPR_U32(ctx, 0))") != std::string::npos, "CTC2 should only write the sticky flags");
+            t.IsTrue(without.find("__m128 res = PS2_VSUB(ctx->vu0_vf[4], ctx->vu0_vf[2])") != std::string::npos,
+                     "a function that does not read them should not pay for them");
+        });
+
         tc.Run("DIV.S and RSQRT.S translate to the PS2 semantics helpers", [](TestCase &t)
         {
             CodeGenerator gen({}, {});

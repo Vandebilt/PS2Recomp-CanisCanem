@@ -2,6 +2,7 @@
 
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_rom_device.h"
+#include "ps2x/iop/disc_replacements.h"
 
 #include <algorithm>
 #include <chrono>
@@ -298,6 +299,8 @@ bool PS2Vfs::resolveHostPath(std::string_view path, const PS2VfsMounts &mounts, 
     if (base.empty() || !safeRelativePath(parsed.path, relative))
         return false;
     result = (base / relative).lexically_normal();
+    if (parsed.device == ps2x::iop::Ps2PathDevice::Cdrom)
+        result = ps2x::iop::replacedDiscFile(result, base);
     return true;
 }
 

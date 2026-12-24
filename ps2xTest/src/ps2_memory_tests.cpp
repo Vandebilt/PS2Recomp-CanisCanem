@@ -6,11 +6,14 @@
 #include "ps2_runtime_macros.h"
 #include "Stubs/DMA.h"
 #include "Stubs/GS.h"
+#include "ps2_vif_unpack.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <random>
+#include <string>
 #include <vector>
 
 namespace
@@ -491,6 +494,74 @@ void register_ps2_memory_tests()
                 }
             }
             t.IsTrue(matches, "UNPACK num=0 should copy 256 V4_32 vectors (4096 bytes)");
+        });
+
+        tc.Run("VIF UNPACK a vector at a time leaves what one number at a time leaves", [](TestCase &t)
+        {
+            std::mt19937 random(20261222u);
+            const auto below = [&random](uint32_t limit) { return static_cast<uint32_t>(random() % limit); };
+            const auto fill = [&random](std::vector<uint8_t> &bytes)
+            {
+                for (size_t i = 0; i + 4u <= bytes.size(); i += 4u)
+                {
+                    const uint32_t word = random();
+                    std::memcpy(bytes.data() + i, &word, sizeof(word));
+                }
+            };
+            std::vector<uint8_t> source(4096u + 32u), before(PS2_VU1_DATA_SIZE), one, other;
+            fill(before);
+            uint32_t taken = 0u, refused = 0u, wrong = 0u;
+            std::string first;
+            for (uint32_t n = 0u; n < 60000u; ++n)
+            {
+                if (n % 64u == 0u)
+                    fill(source);
+                uint32_t row[4], col[4], rowOne[4], rowOther[4];
+                for (uint32_t lane = 0u; lane < 4u; ++lane)
+                {
+                    row[lane] = random();
+                    col[lane] = random();
+                }
+                VifUnpack u{};
+                u.source = source.data() + below(16u);
+                u.vn = below(4u);
+                u.vl = below(4u);
+                u.address = below(1024u);
+                u.count = below(8u) == 0u ? 1u + below(256u) : 1u + below(24u);
+                u.cl = below(16u) == 0u ? 1u + below(255u) : 1u + below(6u);
+                u.wl = below(3u) == 0u ? 1u + below(8u) : std::min(u.cl, 1u + below(6u));
+                const uint32_t rest = u.count % u.wl;
+                u.sourceVectors = u.cl >= u.wl ? u.count : u.count / u.wl * u.cl + std::min(rest, u.cl);
+                u.masked = below(2u) != 0u;
+                u.zeroExtend = below(2u) != 0u;
+                u.mask = below(4u) == 0u ? random() : random() & random();
+                u.mode = below(4u);
+                u.col = col;
+
+                one = before;
+                std::memcpy(rowOne, row, sizeof(row));
+                u.memory = one.data();
+                u.row = rowOne;
+                vifUnpackGeneric(u);
+
+                other = before;
+                std::memcpy(rowOther, row, sizeof(row));
+                u.memory = other.data();
+                u.row = rowOther;
+                const bool did = vifUnpackFast(u);
+                ++(did ? taken : refused);
+                const bool expected = u.cl >= u.wl && (u.vl != 3u || u.vn == 3u);
+                const bool same = did ? one == other && std::memcmp(rowOne, rowOther, sizeof(row)) == 0
+                                      : other == before && std::memcmp(row, rowOther, sizeof(row)) == 0;
+                if (did == expected && same)
+                    continue;
+                if (++wrong == 1u)
+                    first = "case " + std::to_string(n) + ": V" + std::to_string(u.vn + 1u) + ", vl " + std::to_string(u.vl) + ", count " + std::to_string(u.count) +
+                            ", cl " + std::to_string(u.cl) + ", wl " + std::to_string(u.wl) + ", masked " + std::to_string(u.masked) + ", mode " + std::to_string(u.mode) +
+                            (did ? "" : ", refused");
+            }
+            t.IsTrue(wrong == 0u, std::to_string(wrong) + " unpacks differ; the first is " + first);
+            t.IsTrue(taken > 30000u && refused > 5000u, "both answers should be common: " + std::to_string(taken) + " and " + std::to_string(refused));
         });
 
         tc.Run("VIF control commands update MARK MASK ROW and COL registers", [](TestCase &t)
@@ -1135,6 +1206,29 @@ void register_ps2_memory_tests()
             t.Equals(order[0], static_cast<uint8_t>(0x11u), "PATH1 should be drained first");
             t.Equals(order[1], static_cast<uint8_t>(0x22u), "PATH2 should be drained second");
             t.Equals(order[2], static_cast<uint8_t>(0x33u), "PATH3 should be drained third");
+        });
+
+        tc.Run("a packet to process at once goes straight through unless others are waiting", [](TestCase &t)
+        {
+            std::vector<const uint8_t *> places;
+            std::vector<uint8_t> order;
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t)
+            {
+                places.push_back(data);
+                order.push_back(data[8]);
+            });
+
+            std::vector<uint8_t> one(16u, 0u), three(16u, 0u);
+            one[8] = 1u;
+            three[8] = 3u;
+            arbiter.process(GifPathId::Path3, three.data(), 16u);
+            t.IsTrue(places.size() == 1u && places[0] == three.data(), "alone it is delivered where it is");
+
+            arbiter.submit(GifPathId::Path3, three.data(), 16u);
+            t.Equals(order.size(), static_cast<size_t>(1u), "one that is only submitted waits");
+            arbiter.process(GifPathId::Path1, one.data(), 16u);
+            t.IsTrue(order == std::vector<uint8_t>({3u, 1u, 3u}), "and then the order is that of the paths");
+            t.IsTrue(arbiter.empty(), "nothing is left");
         });
 
         tc.Run("VIF DIRECTHL stalls behind queued PATH3 IMAGE packets", [](TestCase &t)

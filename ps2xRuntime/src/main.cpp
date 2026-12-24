@@ -1,3 +1,4 @@
+#include "lib/ps2_program_pages.h"
 #include "ps2_runtime.h"
 #include "games_database.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
@@ -166,6 +167,8 @@ namespace
 
 int main(int argc, char *argv[])
 {
+    ps2_host::stayAwake();
+    ps2_host::readProgramAhead();
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
 #endif

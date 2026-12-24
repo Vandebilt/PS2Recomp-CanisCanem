@@ -1650,6 +1650,39 @@ void register_ps2_runtime_kernel_tests()
             t.Equals((readConfig1 >> 16) & 0x1Fu, 10u, "SetOsdConfigParam2 should sync ConfigParam.language");
         });
 
+        tc.Run("OSD config reports a 16:9 screen to Bully so it draws its widescreen picture", [](TestCase &t)
+        {
+            // Bully asks the console for its screen type once at start up and only runs its widescreen code when it
+            // is 16:9. The runtime recognises the game by three instruction words of its code image.
+            const auto screenTypeOf = [&t](TestEnv &env)
+            {
+                writeGuestU32(env.rdram.data(), K_PARAM_ADDR, 0xFFFFFFFFu);
+                setRegU32(env.ctx, 4, K_PARAM_ADDR);
+                t.IsTrue(callSyscall(0x4Bu, env.rdram.data(), &env.ctx, &env.runtime),
+                         "GetOsdConfigParam syscall should dispatch");
+                return (readGuestU32(env.rdram.data(), K_PARAM_ADDR) >> 1) & 0x3u;
+            };
+
+            {
+                TestEnv env; // nothing recognisable in RAM: the console keeps its own setting
+                t.IsTrue(screenTypeOf(env) != 2u, "a game the runtime does not know should not be told the screen is 16:9");
+            }
+            {
+                TestEnv env;
+                writeGuestU32(env.rdram.data(), 0x22280Cu, 0x3C01BF00u); // lui at,0xBF00
+                writeGuestU32(env.rdram.data(), 0x1D4CF4u, 0x3C024000u); // lui v0,0x4000
+                writeGuestU32(env.rdram.data(), 0x47163Cu, 0x9063702Eu); // lbu v1,0x702E(v1)
+                t.Equals(screenTypeOf(env), 2u, "Bully should be told the console is set to 16:9");
+            }
+            {
+                TestEnv env; // a code image whose words differ is a different game or version
+                writeGuestU32(env.rdram.data(), 0x22280Cu, 0x3C01BF00u);
+                writeGuestU32(env.rdram.data(), 0x1D4CF4u, 0x3C024000u);
+                writeGuestU32(env.rdram.data(), 0x47163Cu, 0x9063702Fu);
+                t.IsTrue(screenTypeOf(env) != 2u, "a different code image should not be taken for Bully");
+            }
+        });
+
         tc.Run("numeric syscall 0x83 finds matching table entry", [](TestCase &t)
         {
             TestEnv env;

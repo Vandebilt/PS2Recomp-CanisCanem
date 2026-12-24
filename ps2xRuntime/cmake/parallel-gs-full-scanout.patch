@@ -1,0 +1,252 @@
+Lets paraLLEl-GS (e687f14, LGPL-3.0+) scan out the 4x4 grid of points inside each pixel: 2560x1792 for a 640x448 picture.
+With 16 samples (PS2X_GS_SSAA=16) every point has its own; with 8 (PS2X_GS_SSAA=8, about half the work) they fill every
+other point, like a chessboard, and the rest come from their neighbours. Apply it in the parallel-gs folder with
+`patch -p1`, then compile the shader into gs/shaders/sample_circuit_spirv.inc (two uint32_t arrays, sample_circuit_spirv_0
+and sample_circuit_spirv_1) with
+  glslc --target-env=vulkan1.1 -O -DPROMOTED=<0|1> -I gs/shaders gs/shaders/sample_circuit.frag
+
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -4151,8 +4151,9 @@
+ 	auto valid_extent = rect.valid_extent;
+ 	if (super_samples > 1)
+ 	{
+-		valid_extent.width *= 2;
+-		valid_extent.height *= 2;
++		const uint32_t scale = (super_samples & 0x100u) != 0 ? 4 : 2; // see sample_circuit.frag
++		valid_extent.width *= scale;
++		valid_extent.height *= scale;
+ 	}
+ 	cmd.set_scissor({{ 0, 0 }, valid_extent });
+ 
+@@ -4177,6 +4178,8 @@
+ 	push.dby = uint32_t(dispfb.DBY);
+ 	push.phase = rect.phase_offset;
+ 	push.phase_stride = rect.phase_stride;
++	if ((super_samples & 0x100u) != 0)
++		push.phase_stride |= img.get_width() << 4 | img.get_height() << 17; // see grid_point() in sample_circuit.frag
+ 	cmd.push_constants(&push, 0, sizeof(push));
+ 
+ 	cmd.checkpoint("sample-crtc");
+@@ -4622,6 +4625,9 @@
+ 		}
+ 	}
+ 
++	// 16 samples (the whole 4x4 grid) and 8 (every other point of it) scan out at four times the resolution each way; 4 at twice.
++	const uint32_t scanout_scale = !high_resolution_scanout ? 1 : sampling_rate_x_log2 >= 1 && sampling_rate_y_log2 == 2 ? 4 : 2;
++
+ 	if (EN1)
+ 	{
+ 		if (device->consumes_debug_markers())
+@@ -4645,11 +4651,11 @@
+ 		{
+ 			if (high_resolution_scanout)
+ 			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
++				image_info.width *= scanout_scale;
++				image_info.height *= scanout_scale;
+ 			}
+ 			circuit1 = device->create_image(image_info);
+-			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
++			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples | (scanout_scale == 4 ? 0x100u : 0u), promoted1);
+ 			device->set_name(*circuit1, "Circuit1");
+ 		}
+ 
+@@ -4703,11 +4709,11 @@
+ 		{
+ 			if (high_resolution_scanout)
+ 			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
++				image_info.width *= scanout_scale;
++				image_info.height *= scanout_scale;
+ 			}
+ 			circuit2 = device->create_image(image_info);
+-			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
++			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples | (scanout_scale == 4 ? 0x100u : 0u), promoted2);
+ 			device->set_name(*circuit2, "Circuit2");
+ 		}
+ 
+@@ -4765,8 +4771,8 @@
+ 		// Need to do all the CRTC offset math in single sampled domain to avoid lots of confusing cases later.
+ 		if (high_resolution_scanout)
+ 		{
+-			horiz_resolution0 >>= 1;
+-			horiz_resolution1 >>= 1;
++			horiz_resolution0 /= scanout_scale;
++			horiz_resolution1 /= scanout_scale;
+ 		}
+ 
+ 		uint32_t magh1 = priv.display1.MAGH + 1;
+@@ -4813,8 +4819,8 @@
+ 
+ 		if (high_resolution_scanout)
+ 		{
+-			effective_mode_width *= 2;
+-			effective_mode_height *= 2;
++			effective_mode_width *= scanout_scale;
++			effective_mode_height *= scanout_scale;
+ 		}
+ 
+ 		bool is_raw_circuit1 =
+@@ -4837,8 +4843,8 @@
+ 			                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+ 			                  info.dst_stage, info.dst_access);
+ 
+-			result.internal_width = result.image->get_width() >> int(high_resolution_scanout);
+-			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
++			result.internal_width = result.image->get_width() / scanout_scale;
++			result.internal_height = result.image->get_height() / scanout_scale;
+ 			result.double_strike = double_strike;
+ 
+ 			flush_submit(0);
+@@ -4848,13 +4854,13 @@
+ 
+ 	result.internal_width = mode_width;
+ 	result.internal_height = mode_height;
+-	image_info.width = mode_width << int(high_resolution_scanout);
+-	image_info.height = mode_height << int(high_resolution_scanout);
++	image_info.width = mode_width * scanout_scale;
++	image_info.height = mode_height * scanout_scale;
+ 
+ 	if (field_aware_rendering)
+ 	{
+ 		// Avoid a one line flicker due to field rendering.
+-		image_info.height--;
++		image_info.height -= scanout_scale / 2;
+ 	}
+ 
+ 	auto merged = device->create_image(image_info);
+@@ -4920,13 +4926,13 @@
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				vp.x *= float(scanout_scale);
++				vp.y *= float(scanout_scale);
++				vp.width *= float(scanout_scale);
++				vp.height *= float(scanout_scale);
+ 
+ 				if (field_aware_rendering && !info.phase)
+-					vp.y -= 1.0f;
++					vp.y -= float(scanout_scale / 2);
+ 			}
+ 
+ 			cmd.set_viewport(vp);
+@@ -4953,13 +4959,13 @@
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				vp.x *= float(scanout_scale);
++				vp.y *= float(scanout_scale);
++				vp.width *= float(scanout_scale);
++				vp.height *= float(scanout_scale);
+ 
+ 				if (field_aware_rendering && !info.phase)
+-					vp.y -= 1.0f;
++					vp.y -= float(scanout_scale / 2);
+ 			}
+ 
+ 			cmd.set_viewport(vp);
+--- a/gs/shaders/sample_circuit.frag
++++ b/gs/shaders/sample_circuit.frag
+@@ -39,7 +39,11 @@
+ 
+ layout(constant_id = 0) const int PSM = 0;
+ layout(constant_id = 1) const uint VRAM_MASK = 4 * 1024 * 1024 - 1;
+-layout(constant_id = 2) const uint SUPER_SAMPLES = 1;
++layout(constant_id = 2) const uint SUPER_SAMPLES_FLAGS = 1;
++// 0x100: every point of the 4x4 grid becomes a pixel, instead of averaging samples into 2x2. With 16 samples each point has
++// its own; with 8 they fill it like the black squares of a chessboard and the white ones are worked out from their neighbours.
++const uint SUPER_SAMPLES = SUPER_SAMPLES_FLAGS & 0xffu;
++const bool FULL_GRID = (SUPER_SAMPLES_FLAGS & 0x100u) != 0u;
+ 
+ const bool is_tex_16bit = PSM == PSMCT16 || PSM == PSMCT16S || PSM == PSMZ16 || PSM == PSMZ16S;
+ 
+@@ -95,8 +99,56 @@
+ }
+ #endif
+ 
++#if PROMOTED
++const uint GRID_BASE_LAYER = 1;
++#else
++const uint GRID_BASE_LAYER = 2;
++#endif
++
++// A point of the grid, counted from the first pixel of the picture. phase_stride also carries the size of the grid here.
++vec4 grid_point(ivec2 p)
++{
++    uvec2 coord = uvec2(p >> 2) * uvec2(1u, registers.phase_stride & 0xfu) +
++        uvec2(registers.dbx, registers.dby + registers.phase);
++#if !PROMOTED
++    uint coord_addr = swizzle_PS2(coord.x, coord.y, registers.fbp * PGS_BLOCKS_PER_PAGE, registers.fbw, PSM, VRAM_MASK);
++    #define GRID_ADDR coord_addr
++#else
++    #define GRID_ADDR coord
++#endif
++    if (!super_sample_is_valid(GRID_ADDR))
++        return sample_vram(GRID_ADDR, 0);
++
++    // The order the ubershader gives the samples: y0 x0 y1 x1 from the lowest bit up, and y0 x1 y1 on the chessboard.
++    uvec2 sub = uvec2(p & 3);
++    uint index = SUPER_SAMPLES == 16 ?
++        (sub.y & 1u) | (sub.x & 1u) << 1u | (sub.y >> 1u) << 2u | (sub.x >> 1u) << 3u :
++        (sub.y & 1u) | (sub.x >> 1u) << 1u | (sub.y >> 1u) << 2u;
++    return sample_vram(GRID_ADDR, GRID_BASE_LAYER + index);
++}
++
+ void main()
+ {
++    if (FULL_GRID)
++    {
++        ivec2 p = ivec2(gl_FragCoord.xy);
++        if (SUPER_SAMPLES == 16 || ((p.x ^ p.y) & 1) == 0)
++        {
++            FragColor = grid_point(p);
++            return;
++        }
++
++        // Along the direction in which the picture changes least, so that edges stay sharp.
++        ivec2 size = ivec2(registers.phase_stride >> 4u & 0x1fffu, registers.phase_stride >> 17u);
++        vec4 left = grid_point(ivec2(p.x > 0 ? p.x - 1 : p.x + 1, p.y));
++        vec4 right = grid_point(ivec2(p.x + 1 < size.x ? p.x + 1 : p.x - 1, p.y));
++        vec4 up = grid_point(ivec2(p.x, p.y > 0 ? p.y - 1 : p.y + 1));
++        vec4 down = grid_point(ivec2(p.x, p.y + 1 < size.y ? p.y + 1 : p.y - 1));
++        float across = dot(abs(left - right).rgb, vec3(1.0)), along = dot(abs(up - down).rgb, vec3(1.0));
++        FragColor = across < along ? 0.5 * (left + right) : 0.5 * (up + down);
++        return;
++    }
++
+     uvec2 super_sampled_coord = uvec2(gl_FragCoord.xy);
+     uvec2 single_sampled_coord;
+     if (SUPER_SAMPLES >= 4)
+--- a/gs/shaders/slangmosh.hpp
++++ b/gs/shaders/slangmosh.hpp
+@@ -10,6 +10,7 @@
+ 
+ namespace ParallelGS
+ {
++#include "sample_circuit_spirv.inc"
+ static const uint32_t spirv_bank[] =
+ {
+ 	0x07230203u, 0x00010300u, 0x000d000bu, 0x00000af4u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+@@ -19703,9 +19704,9 @@
+ 	layout.unserialize(reflection_bank + 3828, 348);
+ 	this->quad = device.request_shader(spirv_bank + 136952, 992, &layout);
+ 	layout.unserialize(reflection_bank + 4176, 348);
+-	this->sample_circuit[0] = device.request_shader(spirv_bank + 137200, 14208, &layout);
++	this->sample_circuit[0] = device.request_shader(sample_circuit_spirv_0, sizeof(sample_circuit_spirv_0), &layout);
+ 	layout.unserialize(reflection_bank + 4524, 348);
+-	this->sample_circuit[1] = device.request_shader(spirv_bank + 140752, 2596, &layout);
++	this->sample_circuit[1] = device.request_shader(sample_circuit_spirv_1, sizeof(sample_circuit_spirv_1), &layout);
+ 	layout.unserialize(reflection_bank + 4872, 348);
+ 	this->blit_circuit = device.request_shader(spirv_bank + 141401, 548, &layout);
+ 	layout.unserialize(reflection_bank + 5220, 348);

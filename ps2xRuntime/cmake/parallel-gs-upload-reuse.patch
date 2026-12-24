@@ -1,0 +1,99 @@
+The buffers that paraLLEl-GS (e687f14, LGPL-3.0+) uploads textures through are used again once the GPU is done with them, on
+top of parallel-gs-full-scanout.patch and parallel-gs-letters.patch.
+
+They live in the memory of the card that the CPU can write directly, of which there are 256 MiB on many machines. Given back
+when full, as upstream does, that memory went to the driver and came back several times per second, and now and then the
+driver took tens of milliseconds over it, with the game waiting.
+
+Apply it in the parallel-gs folder with `patch -p1`.
+
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -831,6 +831,7 @@
+ 	}
+ 
+ 	buffers = {};
++	spent_rebar_scratch.clear();
+ 	device = device_;
+ 	vram_size = options.vram_size;
+ 	next_clut_instance = 0;
+@@ -994,13 +995,33 @@
+ 	{
+ 		Vulkan::BufferCreateInfo info = {};
+ 		constexpr VkDeviceSize DefaultScratchBufferSize = 32 * 1024 * 1024;
+-		info.size = std::max<VkDeviceSize>(size, DefaultScratchBufferSize);
++		// Smaller, so that all of them fit where the CPU can write directly even when that is a window of 256 MiB.
++		constexpr VkDeviceSize DefaultUploadBufferSize = 16 * 1024 * 1024;
++		const VkDeviceSize default_size = data ? DefaultUploadBufferSize : DefaultScratchBufferSize;
++		info.size = std::max<VkDeviceSize>(size, default_size);
+ 		info.domain = data ? Vulkan::BufferDomain::LinkedDeviceHostPreferDevice : Vulkan::BufferDomain::Device;
+ 		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+ 		             VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+ 		             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+ 
+-		scratch.buffer = device->create_buffer(info);
++		if (data && scratch.buffer && scratch.size == default_size)
++			spent_rebar_scratch.push_back({ std::move(scratch.buffer), num_submissions });
++
++		// What was submitted with a frame context is over by the time that context comes around again. A texture that is still
++		// waiting for its upload also needs what is in its buffer.
++		const auto is_free = [this](const SpentScratch &spent) {
++			return num_submissions - spent.last_submission >= device->get_num_frame_contexts() &&
++			       std::none_of(texture_uploads.begin(), texture_uploads.end(), [&spent](const TextureUpload &upload) {
++				       return upload.scratch.buffer.get() == spent.buffer.get();
++			       });
++		};
++		if (data && info.size == default_size && !spent_rebar_scratch.empty() && is_free(spent_rebar_scratch.front()))
++		{
++			scratch.buffer = std::move(spent_rebar_scratch.front().buffer);
++			spent_rebar_scratch.erase(spent_rebar_scratch.begin());
++		}
++		else
++			scratch.buffer = device->create_buffer(info);
+ 		scratch.offset = 0;
+ 		scratch.size = info.size;
+ 	}
+@@ -1213,7 +1234,10 @@
+ 	// If we have a timeline trace, we'd like it to be somewhat readable.
+ 	// Only do garbage collection at frame boundaries.
+ 	if (!device->get_system_handles().timeline_trace_file)
++	{
+ 		device->next_frame_context();
++		num_submissions++;
++	}
+ 
+ 	log_timestamps();
+ 	check_bug_feedback();
+@@ -3912,7 +3936,13 @@
+ 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	// TODO: We could potentially sort this based on shader key to avoid some context rolls, but eeeeeh.
+ 	for (auto &upload : texture_uploads)
++	{
+ 		upload_texture(upload);
++		// Its data may be in a buffer that filled up some submissions ago.
++		for (auto &spent : spent_rebar_scratch)
++			if (spent.buffer.get() == upload.scratch.buffer.get())
++				spent.last_submission = num_submissions;
++	}
+ 
+ 	if (enable_timestamps)
+ 	{
+--- a/gs/gs_renderer.hpp
++++ b/gs/gs_renderer.hpp
+@@ -357,6 +357,16 @@
+ 		VkDeviceSize size = 0;
+ 	};
+ 
++	// Full buffers of rebar_scratch, oldest first, each to be written again once the GPU is done with it. Giving them back instead
++	// makes Granite free and allocate a block of that scarce memory several times per second, which the driver does not always do fast.
++	struct SpentScratch
++	{
++		Vulkan::BufferHandle buffer;
++		uint64_t last_submission;
++	};
++	std::vector<SpentScratch> spent_rebar_scratch;
++	uint64_t num_submissions = 0;
++
+ 	struct AttributeScratch : Scratch
+ 	{
+ 		Vulkan::BufferHandle gpu_buffer;

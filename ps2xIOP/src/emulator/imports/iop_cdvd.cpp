@@ -3,6 +3,7 @@
 #include "../core/iop_cpu.h"
 #include "../core/iop_kernel.h"
 #include "../core/iop_memory.h"
+#include "ps2x/iop/disc_replacements.h"
 #include "ps2x/iop/iop_host.h"
 #include "ps2x/iop/ps2_path.h"
 
@@ -394,24 +395,25 @@ namespace ps2x::iop::detail
         // card drivers stamp saved files with it, so an unanswered call leaves garbage dates on the card.
         bool readClock(uint32_t address)
         {
-            const std::time_t now = std::time(nullptr);
-            std::tm local{};
+            // The clock of every console keeps the time of Japan.
+            const std::time_t now = std::time(nullptr) + 9 * 60 * 60;
+            std::tm japan{};
 #ifdef _WIN32
-            localtime_s(&local, &now);
+            gmtime_s(&japan, &now);
 #else
-            localtime_r(&now, &local);
+            gmtime_r(&now, &japan);
 #endif
             const auto bcd = [](int value)
             { return static_cast<uint8_t>(((value / 10) << 4) | (value % 10)); };
             const uint8_t clock[8] = {
                 0u,
-                bcd(local.tm_sec),
-                bcd(local.tm_min),
-                bcd(local.tm_hour),
+                bcd(japan.tm_sec),
+                bcd(japan.tm_min),
+                bcd(japan.tm_hour),
                 0u,
-                bcd(local.tm_mday),
-                bcd(local.tm_mon + 1),
-                bcd((local.tm_year + 1900) % 100),
+                bcd(japan.tm_mday),
+                bcd(japan.tm_mon + 1),
+                bcd((japan.tm_year + 1900) % 100),
             };
             return address != 0u && memory.writeRam(address, clock, sizeof(clock));
         }
@@ -486,7 +488,8 @@ namespace ps2x::iop::detail
                 node.directory = directory;
                 if (!directory)
                 {
-                    const uint64_t fileSize = entry.file_size(error);
+                    node.hostPath = replacedDiscFile(entry.path(), nodes.front().hostPath);
+                    const uint64_t fileSize = std::filesystem::file_size(node.hostPath, error);
                     if (error)
                         continue;
                     node.size = static_cast<uint32_t>(std::min<uint64_t>(fileSize, std::numeric_limits<uint32_t>::max()));

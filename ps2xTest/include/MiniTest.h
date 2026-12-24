@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -129,6 +130,13 @@ public:
         {
             const std::string& suiteName = c.first;
             const TestCaseCallback& suiteCallback = c.second;
+            if (const char* only = std::getenv("PS2X_TEST_ONLY")) // part of the name of the suites to run
+            {
+                if (suiteName.find(only) == std::string::npos)
+                {
+                    continue;
+                }
+            }
 
             std::cout << "\n[Suite]: " << suiteName << std::endl;
 
