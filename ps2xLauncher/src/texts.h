@@ -2,20 +2,20 @@
 
 namespace launcher
 {
-    // All that the window says. %s: what is said of it in each case.
+    // All that the window says. %s: what is said of it in each case. %g: the game, with the disc that it needs.
     struct Texts
     {
         const wchar_t *subtitle, *chooseTitle, *chooseBody, *choose, *chooseOther, *change;
         const wchar_t *checking, *ready, *readyHint, *play, *preparing, *preparingBody, *copying, *copyingBody, *starting, *startingBody;
         const wchar_t *wrong, *missing, *notDisc, *compressed, *cutShort, *otherGame, *changed;
         const wchar_t *failed, *closed, *noProgram, *noVulkan, *oldProcessor, *noRoom, *cannotWrite, *crashed, *openLog;
-        const wchar_t *saves, *otherLanguage, *notice, *images, *allFiles;
+        const wchar_t *saves, *otherLanguage, *notice, *images, *allFiles, *unitedStates, *europe, *japan;
     };
 
     inline constexpr Texts kEnglish = {
         .subtitle = L"Your PlayStation 2 disc, played on Windows.",
         .chooseTitle = L"Your copy of the game",
-        .chooseBody = L"Choose the ISO file of your disc (%s), or drag it here.",
+        .chooseBody = L"Choose the ISO file of your disc of %g, or drag it here.",
         .choose = L"Choose the ISO…",
         .chooseOther = L"Choose another ISO…",
         .change = L"Change ISO…",
@@ -34,7 +34,7 @@ namespace launcher
         .notDisc = L"That file is not the ISO of a disc.",
         .compressed = L"It is compressed (%s). Extract it, and choose the ISO that comes out.",
         .cutShort = L"The ISO is not complete: %s are missing. Make the copy of your disc again.",
-        .otherGame = L"That disc is another one (%s). The one needed is %s.",
+        .otherGame = L"That disc is another one (%s). This launcher only opens %g.",
         .changed = L"That ISO has been modified. An untouched copy of your disc is needed.",
         .failed = L"It could not be opened",
         .closed = L"The game closed",
@@ -50,12 +50,15 @@ namespace launcher
         .notice = L"The game does not come with this program: your own disc is needed.",
         .images = L"Images of a disc",
         .allFiles = L"All files",
+        .unitedStates = L"United States",
+        .europe = L"Europe",
+        .japan = L"Japan",
     };
 
     inline constexpr Texts kSpanish = {
         .subtitle = L"Tu disco de PlayStation 2, jugado en Windows.",
         .chooseTitle = L"Tu copia del juego",
-        .chooseBody = L"Elige el archivo ISO de tu disco (%s), o arrástralo aquí.",
+        .chooseBody = L"Elige el archivo ISO de tu disco de %g, o arrástralo aquí.",
         .choose = L"Elegir el ISO…",
         .chooseOther = L"Elegir otro ISO…",
         .change = L"Cambiar ISO…",
@@ -74,7 +77,7 @@ namespace launcher
         .notDisc = L"Ese archivo no es el ISO de un disco.",
         .compressed = L"Está comprimido (%s). Descomprímelo y elige el ISO que salga.",
         .cutShort = L"El ISO está incompleto: le faltan %s. Vuelve a copiarlo de tu disco.",
-        .otherGame = L"Ese disco es otro (%s). Hace falta %s.",
+        .otherGame = L"Ese disco es otro (%s). Este lanzador solo abre %g.",
         .changed = L"Ese ISO está modificado. Hace falta una copia sin cambios de tu disco.",
         .failed = L"No se pudo abrir",
         .closed = L"El juego se cerró",
@@ -90,5 +93,8 @@ namespace launcher
         .notice = L"Este programa no trae el juego: hace falta tu propio disco.",
         .images = L"Imágenes de disco",
         .allFiles = L"Todos los archivos",
+        .unitedStates = L"Estados Unidos",
+        .europe = L"Europa",
+        .japan = L"Japón",
     };
 }

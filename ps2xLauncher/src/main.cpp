@@ -226,7 +226,7 @@ namespace
 
             m_play = m_quiet;
             if (m_image.empty())
-                show({.said = {wide(serialOf(m_game.program))}});
+                show({});
             else
                 choose(m_image);
             return true;
@@ -275,7 +275,7 @@ namespace
                      const Check check = checkImage(image, m_game, m_fixes);
                      wchar_t size[64]{};
                      StrFormatByteSizeW(static_cast<LONGLONG>(check.missingBytes), size, 64u);
-                     const std::wstring detail = wide(check.detail), own = wide(serialOf(m_game.program));
+                     const std::wstring detail = wide(check.detail);
                      switch (check.verdict)
                      {
                      case Verdict::good: return say({Stage::ready, &Texts::ready, nullptr, {image.wstring()}});
@@ -283,7 +283,7 @@ namespace
                      case Verdict::notDisc: return say({Stage::wrong, &Texts::wrong, &Texts::notDisc});
                      case Verdict::compressed: return say({Stage::wrong, &Texts::wrong, &Texts::compressed, {detail}});
                      case Verdict::cutShort: return say({Stage::wrong, &Texts::wrong, &Texts::cutShort, {size}});
-                     case Verdict::otherGame: return say({Stage::wrong, &Texts::wrong, &Texts::otherGame, {detail.empty() ? L"?" : detail, own}});
+                     case Verdict::otherGame: return say({Stage::wrong, &Texts::wrong, &Texts::otherGame, {detail.empty() ? L"?" : detail}});
                      case Verdict::changed: return say({Stage::wrong, &Texts::wrong, &Texts::changed});
                      } });
         }
@@ -431,7 +431,23 @@ namespace
 
         // ---- What it shows
 
-        std::wstring bodyText() const { return m_scene.body == nullptr ? (m_scene.said.empty() ? std::wstring() : m_scene.said[0]) : filled(m_texts->*m_scene.body, m_scene.said); }
+        // The same game has another program in each part of the world, so the one that is needed is said in full.
+        std::wstring gameName() const
+        {
+            const std::string &region = m_game.region;
+            const std::wstring where = region == "US" ? m_texts->unitedStates : region == "EU" ? m_texts->europe : region == "JP" ? m_texts->japan : wide(region);
+            return wide(m_game.title) + L" (" + where + (where.empty() ? L"" : L", ") + wide(serialOf(m_game.program)) + L")";
+        }
+
+        std::wstring bodyText() const
+        {
+            if (m_scene.body == nullptr)
+                return m_scene.said.empty() ? std::wstring() : m_scene.said[0];
+            std::wstring text = m_texts->*m_scene.body;
+            if (const size_t at = text.find(L"%g"); at != std::wstring::npos)
+                text.replace(at, 2u, gameName());
+            return filled(std::move(text), m_scene.said);
+        }
 
         void show(Scene scene)
         {

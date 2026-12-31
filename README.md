@@ -5,6 +5,9 @@
 Also check our [WIKI](https://github.com/ran-j/PS2Recomp/wiki)
 
 
+> [!IMPORTANT]
+> This copy is about one game: **Bully** for PlayStation 2 (United States, SLUS-21269), which was called *Canis Canem Edit* in Europe. It is not an emulator: a game has to be recompiled before it can be played, and the launcher opens only the one that it was made for. With the disc of any other game, or with the European one, it says so and does not go on. No file of the game is in here: your own disc is needed.
+
 This project statically recompiles PS2 ELF binaries into C++ and provides a runtime to execute the generated code.
 
 ### Modules
