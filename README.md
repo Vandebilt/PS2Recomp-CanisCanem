@@ -13,6 +13,7 @@ This project statically recompiles PS2 ELF binaries into C++ and provides a runt
 * `ps2xRecomp`: reads TOML + ELF, decodes R5900 instructions, and generates C++ output.
 * `ps2xRuntime`: hosts memory, function registration, syscall dispatch, and hardware stubs.
 * `ps2xIOP`: R3000A IRX execution, a virtual IOP kernel, and generic HLE fallbacks.
+* `ps2xLauncher`: a window for Windows where players choose the ISO of their own disc and play.
 
 ### Features
 
@@ -187,6 +188,21 @@ Starter file:
 * Never put a game file, or a link to one, in the file.
 
 Other fields (Wikidata item, target platforms, maintainers, links, what help is wanted) and the JSON Schema are in the [specification](https://recomp.fyi/spec).
+
+### Letting Others Play (Windows)
+
+`ps2xLauncher` is for whoever has the disc of a game that you have recompiled, and nothing else installed. It asks for the ISO of that disc, checks that it is the one that the game was recompiled from, mounts it without asking for administrator rights, and opens the game. It reads what it has to know of the game from a small text (see `ps2xLauncher/games/bully.txt`), so the same launcher does for any of them.
+
+`ps2xLauncher/tools/package.py` puts together the folder to hand out:
+
+```bash
+python ps2xLauncher/tools/package.py --game ps2xLauncher/games/bully.txt --disc F:/ --launcher <Launcher.exe> \
+    --program <ps2EntryRunner.exe> --libraries <the folder with its DLLs> --fixes <PS2X_DISC_FIXES> --languages <PS2X_LANGUAGES> --to <a new folder>
+```
+
+* No file of the disc goes in it: the script stops if it finds one. The few files that the game needs a little different (`--fixes`, `--languages`) are made on the player's computer, out of their own disc and of the bytes that are new.
+* The executable is the program of the game, translated. Whether you may hand it out is for you to find out.
+* Saved games and settings are kept in `Saved Games\<title>` of each user, so the folder has nothing personal in it.
 
 ### Limitations
  

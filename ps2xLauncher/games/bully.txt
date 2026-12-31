@@ -1,0 +1,10 @@
+# Bully (PlayStation 2, United States). See tools/package.py.
+title = Bully
+program = SLUS_212.69
+region = US
+sha256 = 597d7816d922cf371d757e653368488c1983f95dcdea0dd70a733650727f52fc
+run = game/ps2EntryRunner.exe
+set PS2X_CAMERA_CURVE = 71,2.69
+set PS2X_PERF_LOG = 1
+set PS2X_GFX_STATS = 1
+set PS2X_STALL_WATCH = 60
