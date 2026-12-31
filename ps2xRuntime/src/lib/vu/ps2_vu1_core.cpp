@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <vector>
@@ -989,9 +990,10 @@ uint64_t vu1CodeHash(const uint8_t *code, const VU1TranslatedProgram::Range *ran
 
 namespace
 {
-    std::vector<VU1TranslatedProgram> &translatedPrograms()
+    // Those that are added do not move the others, which are pointed at.
+    std::deque<VU1TranslatedProgram> &translatedPrograms()
     {
-        static std::vector<VU1TranslatedProgram> programs;
+        static std::deque<VU1TranslatedProgram> programs;
         return programs;
     }
 
@@ -1004,7 +1006,28 @@ namespace
         uint64_t generation = 0u;
         uint32_t count = 0u;
         std::array<const VU1TranslatedProgram *, 4> programs{};
+        bool readsStatus = true;
     };
+
+    // Whether an instruction anywhere in micro memory looks at the status register or sets it: FSEQ, FSSET, FSAND, FSOR.
+    // PS2X_VU1_STRICT_STICKY is for the comparisons with the interpreter, which look at that register too.
+    bool readsStatusRegister(const uint8_t *code, uint32_t codeSize)
+    {
+#if defined(PS2X_VU1_STRICT_STICKY)
+        (void)code;
+        (void)codeSize;
+        return true;
+#else
+        for (uint32_t offset = 0u; offset + 8u <= codeSize; offset += 8u)
+        {
+            uint32_t words[2]; // lower, upper
+            std::memcpy(words, code + offset, sizeof(words));
+            if ((words[0] >> 27u) == (0x14u >> 2u) && (words[1] >> 31u) == 0u)
+                return true;
+        }
+        return false;
+#endif
+    }
     std::array<TranslatedSlot, 8> g_translatedSlots{};
     // Interpreters on different threads (the tests have several) must not pick the same slot.
     std::atomic<uint32_t> g_translatedSlotCursor{0};
@@ -1057,17 +1080,50 @@ namespace
         std::fprintf(stderr, "%s\n", found.count == 0u ? " no translated program (interpreter)" : "");
     }
 
+    // One word out of every seventeen of the micro memory.
+    uint64_t glanceAt(const uint8_t *code)
+    {
+        uint64_t hash = 0x9E3779B97F4A7C15ull;
+        for (uint32_t offset = 0u; offset < VU1FmacOps::kProgramCodeSize; offset += 17u * 8u)
+        {
+            uint64_t word = 0u;
+            std::memcpy(&word, code + offset, sizeof(word));
+            hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
+            hash ^= hash >> 32;
+        }
+        return hash;
+    }
+
     void attachTranslatedPrograms(const void *owner, const uint8_t *code, uint32_t codeSize, uint64_t generation)
     {
         ensureGeneratedProgramsRegistered();
-        TranslatedSlot found{owner, code, generation, 0u, {}};
+        TranslatedSlot found{owner, code, generation, 0u, {}, true};
         if (codeSize == VU1FmacOps::kProgramCodeSize && translatedProgramsEnabled())
         {
-            for (const VU1TranslatedProgram &program : translatedPrograms())
+            const auto holds = [code](const VU1TranslatedProgram &program) { return vu1CodeHash(code, program.code, program.codeRanges) == program.codeHash; };
+            // The game changes of program dozens of times per picture. A few words of the memory say which one it was the last time that
+            // it looked like this, and then only that one is read whole.
+            struct Glance
             {
-                if (found.count < found.programs.size() && vu1CodeHash(code, program.code, program.codeRanges) == program.codeHash)
-                    found.programs[found.count++] = &program;
+                uint64_t seen = 0u;
+                const VU1TranslatedProgram *program = nullptr;
+            };
+            thread_local std::array<Glance, 64> t_glances;
+            const uint64_t seen = glanceAt(code);
+            Glance &glance = t_glances[seen % t_glances.size()];
+            if (glance.program != nullptr && glance.seen == seen && holds(*glance.program))
+                found.programs[found.count++] = glance.program;
+            else
+            {
+                for (const VU1TranslatedProgram &program : translatedPrograms())
+                {
+                    if (found.count < found.programs.size() && holds(program))
+                        found.programs[found.count++] = &program;
+                }
+                if (found.count == 1u)
+                    glance = {seen, found.programs[0]};
             }
+            found.readsStatus = found.count != 0u && readsStatusRegister(code, codeSize);
             if (translatedProgramsLogged())
                 logImage(code, codeSize, found);
         }
@@ -1086,7 +1142,7 @@ namespace
     }
 
     // The program in micro memory that can start at `pc`.
-    const VU1TranslatedProgram *findTranslatedProgram(const void *owner, const uint8_t *code, uint32_t codeSize, uint64_t generation, uint32_t pc)
+    const VU1TranslatedProgram *findTranslatedProgram(const void *owner, const uint8_t *code, uint32_t codeSize, uint64_t generation, uint32_t pc, bool &readsStatus)
     {
         const auto current = [&]() -> const TranslatedSlot *
         {
@@ -1103,6 +1159,7 @@ namespace
             attachTranslatedPrograms(owner, code, codeSize, generation);
             slot = current();
         }
+        readsStatus = slot == nullptr || slot->readsStatus;
         for (uint32_t i = 0u; slot != nullptr && i < slot->count; ++i)
         {
             const VU1TranslatedProgram &program = *slot->programs[i];
@@ -1305,8 +1362,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     // A program translated ahead of time runs to its end, or hands the exact state back to the loops below.
     if (useVuRounding && m_unit == Unit::VU1 && memory != nullptr && vuCode == memory->getVU1Code() && dataSize == VU1FmacOps::kProgramDataSize)
     {
-        const VU1TranslatedProgram *program = findTranslatedProgram(this, vuCode, codeSize, memory->getVU1CodeGeneration(), m_state.pc);
-        const bool enter = program != nullptr && m_cycle + program->reach < pipelinedWindowStart && VU1Program::canEnter(*this);
+        bool readsStatus = true;
+        const VU1TranslatedProgram *program = findTranslatedProgram(this, vuCode, codeSize, memory->getVU1CodeGeneration(), m_state.pc, readsStatus);
+        const bool enter = program != nullptr && m_cycle + program->reach < pipelinedWindowStart && VU1Program::canEnter(*this, readsStatus);
         if (enter)
             programEnded = VU1Program::run(*this, *program, vuData, static_cast<uint32_t>(pipelinedWindowStart - m_cycle));
         countRun(program != nullptr, enter, programEnded);

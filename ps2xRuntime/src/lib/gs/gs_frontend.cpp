@@ -134,6 +134,12 @@ namespace ps2gs
         if (GpuRenderer *renderer = g_gpuRenderer.load(std::memory_order_acquire))
             renderer->waitIdle();
     }
+
+    void EndGpuRendererPicture()
+    {
+        if (GpuRenderer *renderer = g_gpuRenderer.load(std::memory_order_acquire))
+            renderer->endPicture();
+    }
 }
 
 

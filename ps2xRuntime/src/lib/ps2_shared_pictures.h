@@ -5,6 +5,7 @@
 #include "runtime/gs/gs_gpu_renderer.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -44,15 +45,15 @@ namespace ps2_host
 #endif
         }
 
-        // The newest picture, or nullptr when there is none or they do not stay on the GPU.
-        const Texture2D *update(ps2gs::GpuRenderer &renderer)
+        // The picture for this refresh, or nullptr when there is none or they do not stay on the GPU. `each`: see GpuRenderer::takeShared.
+        const Texture2D *update(ps2gs::GpuRenderer &renderer, int each)
         {
 #if defined(_WIN32)
             if (!m_active)
                 return nullptr;
             giveBack(renderer);
             ps2gs::SharedPicture picture;
-            if (!renderer.takeShared(picture) || picture.slot >= m_slots.size())
+            if (!renderer.takeShared(picture, each) || picture.slot >= m_slots.size())
                 return m_shown >= 0 ? &m_slots[static_cast<size_t>(m_shown)].texture : nullptr;
             Slot &slot = m_slots[picture.slot];
             if (picture.memory != nullptr)
@@ -75,6 +76,7 @@ namespace ps2_host
                 m_newAt = GetTime();
             m_number = picture.tick;
             m_flips = picture.flips;
+            m_drawnAt = picture.drawnAt;
             return &slot.texture;
 #else
             static_cast<void>(renderer);
@@ -87,6 +89,41 @@ namespace ps2_host
         uint64_t flips() const { return m_flips; }
         // Seconds since the number changed.
         double sinceNew() const { return GetTime() - m_newAt; }
+
+        // After each turn of the window. OpenGL lets it get two or three refreshes ahead of the monitor, all of them delay between the hand
+        // and the screen, and none of their pictures can be drawn on again: here it waits until the GPU is done with the turn before this
+        // one. Returns how long ago the picture of that turn had been drawn, in seconds, or less than 0 when there is nothing to say.
+        double endTurn()
+        {
+#if defined(_WIN32)
+            if (!m_active)
+                return -1.0;
+            static const size_t s_ahead = []
+            {
+                const char *text = std::getenv("PS2X_WINDOW_AHEAD"); // turns; 9 leaves it to OpenGL
+                return text != nullptr ? static_cast<size_t>(std::atoi(text)) : size_t{1};
+            }();
+            m_turns.push_back({m_gl.fenceSync(kSyncGpuCommandsComplete, 0u), m_drawnAt});
+            double age = -1.0;
+            while (!m_turns.empty())
+            {
+                const Turn turn = m_turns.front();
+                constexpr unsigned int kFlush = 1u;
+                constexpr uint64_t kLongest = 50000000u; // nanoseconds
+                const bool wait = m_turns.size() > s_ahead;
+                const bool done = m_gl.clientWaitSync(turn.done, kFlush, wait ? kLongest : 0u) != kTimeoutExpired;
+                if (!done && !wait)
+                    break;
+                m_turns.erase(m_turns.begin());
+                if (done && turn.drawnAt != 0)
+                    age = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - turn.drawnAt) / 1.0e9;
+                m_gl.deleteSync(turn.done);
+            }
+            return age;
+#else
+            return -1.0;
+#endif
+        }
 
         // Before the window closes, with its context still current.
         void stop()
@@ -231,6 +268,13 @@ namespace ps2_host
 
         Functions m_gl{};
         std::vector<std::pair<uint32_t, void *>> m_leaving; // slots, and when their last use ends
+        struct Turn
+        {
+            void *done;
+            int64_t drawnAt; // see SharedPicture
+        };
+        std::vector<Turn> m_turns; // of the window, that the GPU may not have finished
+        int64_t m_drawnAt = 0;
 #endif
         std::array<Slot, 8> m_slots{};
         int m_shown = -1;

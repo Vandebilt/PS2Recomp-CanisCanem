@@ -6766,6 +6766,59 @@ void register_ps2_gs_tests()
             t.Equals(runtime.gs().ReadVram(0x2Cu, 0u, 1u, 1u, 0u), 3u, "the second texel comes from the upper half of the byte");
         });
 
+        // The game's own library asks for an image like this: through VIF1, which it then turns round. It is how a photograph gets to the album.
+        tc.Run("an image goes back to memory through VIF1, by its DMA and by its FIFO", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            PS2Memory &memory = runtime.memory();
+            uint8_t *const rdram = memory.getRDRAM();
+            constexpr uint32_t kImage = 0x4000u, kFrom = 0x5000u, kTo = 0x6000u, kPacket = 0x7000u, kVif1 = 0x10009000u;
+
+            uint8_t pixels[64];
+            for (uint32_t i = 0u; i < sizeof(pixels); ++i)
+                pixels[i] = static_cast<uint8_t>(i * 3u + 1u);
+            writeGsImageTest(rdram, kImage, GsImageMem{0u, 0u, 8u, 2u, 0u, 1u, 0u});
+            std::memcpy(rdram + kFrom, pixels, sizeof(pixels));
+            R5900Context load{};
+            setRegU32(load, 4, kImage);
+            setRegU32(load, 5, kFrom);
+            ps2_stubs::sceGsExecLoadImage(rdram, &load, &runtime);
+
+            const uint32_t codes[4] = {0u, 0x06008000u, 0x13000000u, 0x50000006u}; // NOP, MSKPATH3, FLUSHA, DIRECT
+            const uint64_t packet[12] = {5u | (1ull << 15u) | (1ull << 60u), 0xEu, 1ull << 16u, 0x50u, 0u, 0x51u, 8u | (2ull << 32u), 0x52u, 0u, 0x61u, 1u, 0x53u};
+            std::memcpy(rdram + kPacket, codes, sizeof(codes));
+            std::memcpy(rdram + kPacket + 16u, packet, sizeof(packet));
+            const auto move = [&memory](uint32_t address, uint32_t quadwords, uint32_t control)
+            {
+                memory.writeIORegister(kVif1 + 0x20u, quadwords);
+                memory.writeIORegister(kVif1 + 0x10u, address);
+                memory.writeIORegister(kVif1, control);
+                memory.processPendingTransfers();
+                return (memory.readIORegister(kVif1) & 0x100u) == 0u;
+            };
+            const auto turn = [&memory](bool towardsMemory)
+            {
+                memory.writeIORegister(0x10003C00u, towardsMemory ? 1u << 23u : 0u); // VIF1_STAT.FDR
+                memory.gs().busdir = towardsMemory ? 1u : 0u;
+            };
+
+            t.IsTrue(move(kPacket, 7u, 0x101u), "the packet that asks for it is sent");
+            turn(true);
+            std::memset(rdram + kTo, 0xAA, 96u);
+            t.IsTrue(move(kTo, 3u, 0x100u), "the DMA towards memory ends");
+            t.IsTrue(std::memcmp(rdram + kTo, pixels, 48u) == 0, "and brings the first points");
+            t.IsTrue(rdram[kTo + 48u] == 0xAAu, "and no more than it was asked for");
+            t.IsTrue((memory.readIORegister(0x10003C00u) & 0x1F000000u) != 0u, "the FIFO says that there is more");
+            uint8_t rest[16];
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(rest), memory.read128(0x10005000u));
+            t.IsTrue(std::memcmp(rest, pixels + 48u, sizeof(rest)) == 0, "which are the last ones");
+            turn(false);
+            t.IsTrue((memory.readIORegister(0x10003C00u) & 0x1F000000u) == 0u, "and back as it was, nothing");
+            t.IsTrue(move(kPacket, 7u, 0x101u), "when VIF1 goes towards the GS again, it takes packets as always");
+            t.IsTrue(std::memcmp(rdram + kPacket + 16u, packet, sizeof(packet)) == 0, "and leaves memory alone");
+        });
+
         tc.Run("sceGsExecLoadImage and sceGsExecStoreImage roundtrip and free guest packets", [](TestCase &t)
         {
             PS2Runtime runtime;

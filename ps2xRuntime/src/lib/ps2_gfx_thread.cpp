@@ -4,6 +4,7 @@
 #include "ps2_thread_turns.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/gs_gpu_renderer.h"
+#include "runtime/ps2_frame_rate.h"
 #include "runtime/ps2_memory.h"
 
 #include <algorithm>
@@ -96,6 +97,7 @@ namespace ps2gfx
             std::thread::id producer;
             std::optional<bool> fifoPath3Mask;
             uint64_t displayTick = 0;
+            uint32_t shownPages = 0;
             uint64_t frameStart = 0; // jobs submitted before the current frame began
         };
 
@@ -104,6 +106,8 @@ namespace ps2gfx
             static State instance;
             return instance;
         }
+
+        std::atomic<uint64_t> g_worked{0};
 
         // PS2X_GFX_STATS=1: every five seconds, how busy the worker was and how long the EE was held back.
         struct Stats
@@ -115,6 +119,9 @@ namespace ps2gfx
             std::atomic<uint64_t> syncNs{0};
             std::atomic<uint64_t> frames{0};
             std::atomic<uint64_t> frameWaitNs{0};
+            // From a vblank to the first graphics after it, which is when the picture before them is known to be finished.
+            std::atomic<uint64_t> firstKickUs{0};
+            std::atomic<uint64_t> latestFirstKickUs{0};
         };
 
         Stats &stats()
@@ -137,13 +144,16 @@ namespace ps2gfx
                 return;
             last = now;
             Stats &s = stats();
-            std::fprintf(stderr, "[gfx] %.1fs jobs=%llu frames=%llu busy=%.0f%% ee-sync=%llu/%.0fms ee-frame-wait=%.0fms\n",
+            const uint64_t frames = s.frames.exchange(0);
+            std::fprintf(stderr, "[gfx] %.1fs jobs=%llu frames=%llu busy=%.0f%% ee-sync=%llu/%.0fms ee-frame-wait=%.0fms first-kick=%.1f/%.1fms\n",
                          seconds, static_cast<unsigned long long>(s.jobs.exchange(0)),
-                         static_cast<unsigned long long>(s.frames.exchange(0)),
+                         static_cast<unsigned long long>(frames),
                          static_cast<double>(s.busyNs.exchange(0)) / 1.0e7 / seconds,
                          static_cast<unsigned long long>(s.syncs.exchange(0)),
                          static_cast<double>(s.syncNs.exchange(0)) / 1.0e6,
-                         static_cast<double>(s.frameWaitNs.exchange(0)) / 1.0e6);
+                         static_cast<double>(s.frameWaitNs.exchange(0)) / 1.0e6,
+                         static_cast<double>(s.firstKickUs.exchange(0)) / 1.0e3 / static_cast<double>(std::max<uint64_t>(frames, 1u)),
+                         static_cast<double>(s.latestFirstKickUs.exchange(0)) / 1.0e3);
         }
 
         thread_local bool t_onWorker = false;
@@ -182,6 +192,11 @@ namespace ps2gfx
         {
             if (item.display)
                 writeCaptureRegisters(*item.display);
+            if (item.job.empty())
+            {
+                ps2gs::EndGpuRendererPicture();
+                return;
+            }
             try
             {
                 for (const auto &packet : item.job.path3)
@@ -219,9 +234,11 @@ namespace ps2gfx
                 const auto begin = std::chrono::steady_clock::now();
                 execute(memory, item);
                 recycle(item.job);
+                const uint64_t took = nanosecondsSince(begin);
+                g_worked.fetch_add(took, std::memory_order_relaxed);
                 if (stats().enabled)
                 {
-                    stats().busyNs += nanosecondsSince(begin);
+                    stats().busyNs += took;
                     ++stats().jobs;
                     printStats(statsTime);
                 }
@@ -249,6 +266,47 @@ namespace ps2gfx
                     return false;
             }
             return true;
+        }
+
+        uint32_t pagesOf(uint64_t dispfb1, uint64_t dispfb2) { return static_cast<uint32_t>(dispfb1 & 0x1FFu) | static_cast<uint32_t>(dispfb2 & 0x1FFu) << 16u; }
+
+        // Hands a job to the worker. The first one after a vblank takes with it what the display circuits show.
+        void enqueue(PS2Memory &memory, QueuedJob &&item)
+        {
+            State &s = state();
+            const Display display = readDisplay(memory.gs());
+            const bool newFrame = display.vsyncTick != s.displayTick;
+            if (newFrame)
+            {
+                item.display = display;
+                s.displayTick = display.vsyncTick;
+                s.shownPages = pagesOf(display.dispfb1, display.dispfb2);
+            }
+            s.producer = std::this_thread::get_id();
+            {
+                std::unique_lock<std::mutex> lock(s.mutex);
+                if (newFrame)
+                {
+                    // Let the worker be at most one frame behind: everything older than the previous frame must be done.
+                    const auto begin = std::chrono::steady_clock::now();
+                    s.progress.wait(lock, [&s]() { return s.completed.load(std::memory_order_acquire) >= s.frameStart; });
+                    if (stats().enabled)
+                    {
+                        stats().frameWaitNs += nanosecondsSince(begin);
+                        ++stats().frames;
+                        const uint64_t first = static_cast<uint64_t>(ps2perf::frameRate().sinceVblank() * 1.0e6);
+                        stats().firstKickUs += first;
+                        if (first > stats().latestFirstKickUs.load())
+                            stats().latestFirstKickUs.store(first);
+                    }
+                    s.frameStart = s.submitted.load(std::memory_order_acquire);
+                }
+                s.progress.wait(lock, [&s, &item]() { return s.queue.empty() || s.queuedBytes + item.bytes <= kMaxQueuedBytes; });
+                s.queuedBytes += item.bytes;
+                s.queue.push_back(std::move(item));
+                s.submitted.fetch_add(1, std::memory_order_release);
+            }
+            s.ready.notify_one();
         }
     }
 
@@ -351,36 +409,16 @@ namespace ps2gfx
             s.fifoPath3Mask.reset(); // a DMA chain may hold its own MSKPATH3 codes
         }
 
-        const Display display = readDisplay(memory->gs());
-        const bool newFrame = display.vsyncTick != s.displayTick;
-        if (newFrame)
-        {
-            item.display = display;
-            s.displayTick = display.vsyncTick;
-        }
-
         item.job = std::move(job);
-        s.producer = std::this_thread::get_id();
-        {
-            std::unique_lock<std::mutex> lock(s.mutex);
-            if (newFrame)
-            {
-                // Let the worker be at most one frame behind: everything older than the previous frame must be done.
-                const auto begin = std::chrono::steady_clock::now();
-                s.progress.wait(lock, [&s]() { return s.completed.load(std::memory_order_acquire) >= s.frameStart; });
-                if (stats().enabled)
-                {
-                    stats().frameWaitNs += nanosecondsSince(begin);
-                    ++stats().frames;
-                }
-                s.frameStart = s.submitted.load(std::memory_order_acquire);
-            }
-            s.progress.wait(lock, [&s, &item]() { return s.queue.empty() || s.queuedBytes + item.bytes <= kMaxQueuedBytes; });
-            s.queuedBytes += item.bytes;
-            s.queue.push_back(std::move(item));
-            s.submitted.fetch_add(1, std::memory_order_release);
-        }
-        s.ready.notify_one();
+        enqueue(*memory, std::move(item));
+    }
+
+    void vblankOver(PS2Memory &memory)
+    {
+        const State &s = state();
+        const auto &gs = memory.gs();
+        if (active(memory) && gs.vsyncTick.load(std::memory_order_relaxed) != s.displayTick && pagesOf(gs.dispfb1, gs.dispfb2) != s.shownPages)
+            enqueue(memory, QueuedJob{});
     }
 
     void waitIdle()
@@ -417,6 +455,7 @@ namespace ps2gfx
             {
                 writeCaptureRegisters(display);
                 s.displayTick = display.vsyncTick;
+                s.shownPages = pagesOf(display.dispfb1, display.dispfb2);
             }
         }
     }
@@ -426,6 +465,8 @@ namespace ps2gfx
         if (active(memory))
             waitIdle();
     }
+
+    uint64_t worked() { return g_worked.load(std::memory_order_relaxed); }
 
     bool busy()
     {

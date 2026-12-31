@@ -6,6 +6,7 @@
 #include "runtime/ps2_vu1.h"
 // The registry of translated microprograms is private to the runtime library.
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_ops.h"
+#include "../../ps2xRuntime/src/lib/vu/ps2_vu1_program.h"
 #if defined(PS2X_VU1_RANDOM_PROGRAMS) && !defined(PS2X_VU1_TRANSLATED)
 #undef PS2X_VU1_RANDOM_PROGRAMS // the translated programs are SSE4.1 code
 #endif
@@ -309,7 +310,7 @@ namespace
         static const uint8_t kLowerSpecial[] = {
             0x30, 0x31, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
             0x40, 0x41, 0x42, 0x43, 0x64, 0x68, 0x69, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76,
-            0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D};
+            0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E};
         const uint32_t sub = kLowerSpecial[rng.below(static_cast<uint32_t>(sizeof(kLowerSpecial)))];
         return (0x40u << 25) | (fields & 0x01FFF800u) | ((sub & 0x7Cu) << 4) | (sub & 0x3u) | 0x3Cu;
     }
@@ -593,7 +594,7 @@ void register_ps2_vu1_tests()
             t.IsTrue(after.left > before.left, "some slices should end inside a translated program");
         });
 
-        tc.Run("a translated program is recognised by the code it covers and needs the sticky flags set", [](TestCase &t)
+        tc.Run("a translated program is recognised by the code it covers, and needs the sticky flags set where something reads them", [](TestCase &t)
         {
             Vu1Fixture fx;
             t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
@@ -609,18 +610,32 @@ void register_ps2_vu1_tests()
                                                after.missing - before.missing};
             };
             t.IsTrue(counts(program, 0x3C0u)[0] > 0u, "the image it was made from should run translated");
-            t.IsTrue(counts(program, 0u)[1] > 0u, "a run that still has to raise sticky flags should be interpreted");
+            t.IsTrue(counts(program, 0u)[0] > 0u, "nothing here reads the status register: nobody can miss the sticky flags");
 
             // Micro memory keeps the tail of whatever was uploaded before: that is not part of the program.
             std::vector<uint32_t> words(program.words, program.words + program.wordCount);
             const uint32_t end = program.program->code[program.program->codeRanges - 1u].end;
             words.resize(end / 4u + 2u, 0u);
+            words[end / 4u] = 0x16u << 25u | 1u << 16u; // FSAND vi1, 0
+            words[end / 4u + 1u] = kVuUpperNop;
+            const VU1RandomProgram reader{words.data(), static_cast<uint32_t>(words.size()), program.program};
+            t.IsTrue(counts(reader, 0u)[1] > 0u, "a run that still has to raise sticky flags that something reads should be interpreted");
+            t.IsTrue(counts(reader, 0x3C0u)[0] > 0u, "and with all of them set, translated");
+            words[end / 4u + 1u] = 0u;
             words[end / 4u] = 0x12345678u;
             t.IsTrue(counts({words.data(), static_cast<uint32_t>(words.size()), program.program}, 0x3C0u)[0] > 0u,
                      "other code behind the program should not matter");
             words[0] ^= 1u;
             const std::array<uint64_t, 3> other = counts({words.data(), static_cast<uint32_t>(words.size()), program.program}, 0x3C0u);
             t.IsTrue(other[0] == 0u && other[2] > 0u, "a program with one bit changed is another program");
+
+            // The last one found over a memory like this is tried first; it is only a hint.
+            const auto now = [&]() { return counts({words.data(), static_cast<uint32_t>(words.size()), program.program}, 0x3C0u); };
+            words[0] ^= 1u;
+            t.IsTrue(now()[0] > 0u && counts(vu1RandomPrograms[1], 0x3C0u)[0] > 0u && now()[0] > 0u, "each one is itself when they take turns");
+            words[2] ^= 1u; // one that the hint does not look at
+            const std::array<uint64_t, 3> alike = now();
+            t.IsTrue(alike[0] == 0u && alike[2] > 0u, "a bit changed anywhere makes it another program, however alike they look");
         });
 #endif
 
@@ -639,6 +654,52 @@ void register_ps2_vu1_tests()
             const float expected[4] = {0.0f, 0.0f, 0.0f, 1.0f};
             for (uint32_t lane = 0u; lane < 4u; ++lane)
                 t.Equals(vu1.state().vf[3][lane], expected[lane], "MOVE should copy the constant");
+        });
+
+        tc.Run("the flags of a whole operation are those of its exact result, lane by lane", [](TestCase &t)
+        {
+            using Program = VU1FmacOps::Program;
+            const auto scalar = [](uint32_t op, const float *x, const float *y, const float *z, uint32_t dest)
+            {
+                uint32_t mac = 0u;
+                for (uint32_t c = 0u; c < 4u; ++c)
+                {
+                    const uint32_t lane = 8u >> c;
+                    const float term = _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(x[c]), _mm_set_ss(y[c])));
+                    const double left = x[c], right = y[c];
+                    const double exact = op == Program::kAdd    ? left + right
+                                         : op == Program::kSub  ? left - right
+                                         : op == Program::kMul  ? left * right
+                                         : op == Program::kMadd ? static_cast<double>(z[c]) + static_cast<double>(term)
+                                                                : static_cast<double>(z[c]) - static_cast<double>(term);
+                    if ((dest & lane) == 0u)
+                        continue;
+                    const double size = std::fabs(exact);
+                    mac |= size == 0.0 ? lane : size > 3.4028234663852886e38 ? lane << 12 : size < 1.1754943508222875e-38 ? lane | lane << 8 : 0u;
+                    mac |= std::signbit(exact) ? lane << 4 : 0u;
+                }
+                return mac;
+            };
+            static constexpr uint32_t kSpecial[] = {0u, 0x80000000u, 1u, 0x80000001u, 0x007FFFFFu, 0x00800000u, 0x80800000u, 0x3F800000u, 0xBF800000u, 0x7F7FFFFFu, 0xFF7FFFFFu,
+                                             0x7F800000u, 0xFF800000u, 0x20000000u, 0x1FFFFFFFu, 0x5F800000u, 0x3F800001u};
+            uint32_t seed = 20261224u, wrong = 0u;
+            const auto any = [&seed]()
+            {
+                seed = seed * 1664525u + 1013904223u;
+                const uint32_t bits = (seed >> 8) % 3u == 0u ? kSpecial[(seed >> 16) % std::size(kSpecial)] : seed ^ (seed >> 13);
+                float f;
+                std::memcpy(&f, &bits, sizeof(f));
+                return f;
+            };
+            for (int times = 0; times < 200000; ++times)
+            {
+                float x[4], y[4], z[4];
+                for (int c = 0; c < 4; ++c)
+                    x[c] = any(), y[c] = any(), z[c] = any();
+                const uint32_t op = static_cast<uint32_t>(times) % 5u, dest = (seed >> 20) & 15u;
+                wrong += Program::fullEvent(op, _mm_loadu_ps(x), _mm_loadu_ps(y), _mm_loadu_ps(z), dest) != scalar(op, x, y, z, dest) ? 1u : 0u;
+            }
+            t.Equals(wrong, 0u, "of two hundred thousand");
         });
 
         tc.Run("upper ADD applies the destination mask", [](TestCase &t)
@@ -1294,12 +1355,22 @@ void register_ps2_vu1_tests()
             {
                 uint8_t opcode;
                 uint32_t latency;
+                float result; // of (0.25, 0.5, 0.75, 1), or of its x
             };
             constexpr EfuCase cases[] = {
-                {0x70u, 11u}, {0x71u, 18u}, {0x72u, 18u}, {0x73u, 24u},
-                {0x74u, 54u}, {0x75u, 54u}, {0x76u, 12u}, {0x77u, 18u},
-                {0x78u, 12u}, {0x79u, 29u}, {0x7Au, 12u}, {0x7Cu, 54u},
-                {0x7Du, 44u}};
+                {0x70u, 11u, 0.875f},      // ESADD
+                {0x71u, 18u, 1.1428571f},  // ERSADD
+                {0x72u, 18u, 0.9354143f},  // ELENG
+                {0x73u, 24u, 1.0690450f},  // ERLENG
+                {0x74u, 54u, 1.1071487f},  // EATANxy
+                {0x75u, 54u, 1.2490458f},  // EATANxz
+                {0x76u, 12u, 2.5f},        // ESUM
+                {0x78u, 12u, 0.5f},        // ESQRT
+                {0x79u, 18u, 2.0f},        // ERSQRT
+                {0x7Au, 12u, 4.0f},        // ERCPR
+                {0x7Cu, 29u, 0.2474040f},  // ESIN
+                {0x7Du, 54u, 0.2449787f},  // EATAN
+                {0x7Eu, 44u, 0.7788008f}}; // EEXP
 
             for (const EfuCase &efu : cases)
             {
@@ -1325,8 +1396,8 @@ void register_ps2_vu1_tests()
                 t.Equals(vu1.state().cycles,
                          static_cast<uint64_t>(efu.latency + 1u),
                          "WAITP should count every EFU stall as an elapsed VU cycle");
-                t.IsTrue(std::isfinite(vu1.state().p),
-                         "architected EFU opcode should commit a finite P result");
+                t.IsTrue(std::fabs(vu1.state().p - efu.result) < 0.002f,
+                         "EFU opcode " + std::to_string(efu.opcode) + " should leave its result in P, not " + std::to_string(vu1.state().p));
             }
         });
 

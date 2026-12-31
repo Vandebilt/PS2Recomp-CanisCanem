@@ -1,9 +1,12 @@
 #include "runtime/ps2_host_options.h"
+#include "../ps2_picture_pacer.h"
 #include "../ps2_thread_turns.h"
 #include "runtime/gs/gs_gpu_renderer.h"
 #include "runtime/gs/gs_shader_cache.h"
 #include "runtime/gs/gs_types.h"
 #include "runtime/ps2_memory.h"
+
+#include "gs_native.h"
 
 #include "context.hpp"
 #include "device.hpp"
@@ -20,7 +23,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -91,6 +99,7 @@ namespace ps2gs
                 Packet,   // data: whole quadwords of one GIF packet
                 Register, // `address` and `value`
                 Image,    // data: that of a host-to-local transfer
+                Nothing,  // only the vblank before it
             };
             Kind kind = Kind::Packet;
             uint8_t address = 0u;
@@ -204,6 +213,7 @@ namespace ps2gs
             uint32_t displayFbp = 0u;
             uint64_t tick = 0u; // the vblank that it is of
             uint64_t flips = 0u; // see SharedPicture
+            int64_t drawnAt = 0;
             bool reading = false;
             // The picture when it stays on the GPU: an image for others to use, the handle that nobody has taken yet, and whether
             // somebody is showing it.
@@ -223,7 +233,27 @@ namespace ps2gs
                                    : ParallelGS::SuperSampling::X1;
         }
 
-        class ParallelGsRenderer final : public GpuRenderer, public ParallelGS::SignalInterface
+        // Granite asks for what it uses itself, and gs_native.h needs one thing more: blending with two outputs of the program.
+        struct WithDualSource final : Vulkan::DeviceFactory
+        {
+            bool has = false;
+
+            VkDevice create_device(VkPhysicalDevice gpu, const VkDeviceCreateInfo *info) override
+            {
+                VkPhysicalDeviceFeatures can = {};
+                vkGetPhysicalDeviceFeatures(gpu, &can);
+                has = can.dualSrcBlend == VK_TRUE;
+                for (auto *next = static_cast<VkBaseOutStructure *>(const_cast<void *>(info->pNext)); next != nullptr; next = next->pNext)
+                    if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+                        reinterpret_cast<VkPhysicalDeviceFeatures2 *>(next)->features.dualSrcBlend = can.dualSrcBlend;
+                if (info->pEnabledFeatures != nullptr)
+                    const_cast<VkPhysicalDeviceFeatures *>(info->pEnabledFeatures)->dualSrcBlend = can.dualSrcBlend;
+                VkDevice device = VK_NULL_HANDLE;
+                return vkCreateDevice(gpu, info, nullptr, &device) == VK_SUCCESS ? device : VK_NULL_HANDLE;
+            }
+        };
+
+        class ParallelGsRenderer final : public GpuRenderer, public ParallelGS::SignalInterface, private NativeGs::Listener
         {
         public:
             bool init(uint32_t superSampling)
@@ -231,6 +261,7 @@ namespace ps2gs
                 Util::register_thread_index(0u);
                 if (!Vulkan::Context::init_loader(nullptr))
                     return false;
+                m_context.set_device_factory(&m_factory);
                 m_context.set_num_thread_indices(1u);
                 if (!m_context.init_instance_and_device(nullptr, 0u, nullptr, 0u,
                                                         Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
@@ -241,12 +272,13 @@ namespace ps2gs
                 // The renderer has some hundreds of programs compiled when it starts, which takes several cores a minute or more, and
                 // waits for those that are not ready when it needs them. PS2X_SHADER_CACHE=<file> says where to keep them, some 200 MB;
                 // without it, among the temporary files.
-                const char *shaders = std::getenv("PS2X_SHADER_CACHE");
+                const char *kept = std::getenv("PS2X_SHADER_CACHE");
                 std::error_code noFolder;
-                m_shaders = GsShaderCache(shaders != nullptr ? std::filesystem::path(shaders)
-                                                             : std::filesystem::temp_directory_path(noFolder) / "ps2x_gs_shaders.bin");
+                const std::filesystem::path shaders = kept != nullptr ? std::filesystem::path(kept) : std::filesystem::temp_directory_path(noFolder) / "ps2x_gs_shaders.bin";
+                m_shaders = GsShaderCache(shaders);
                 const std::vector<uint8_t> compiled = m_shaders.load();
                 m_device.init_pipeline_cache(compiled.data(), compiled.size());
+                loadWays(shaders);
                 // The renderer hands its work to the GPU every few thousand primitives, a dozen times per picture of a crowded
                 // street, and each time takes the next of these, whose own work must be over. With few of them it waits for the GPU
                 // several times per picture and the two take turns instead of working at once. What bounds the delay is
@@ -296,6 +328,7 @@ namespace ps2gs
                 {
                     m_shaderKeeper.join();
                     saveShaders();
+                    saveWays();
                 }
             }
 
@@ -322,6 +355,23 @@ namespace ps2gs
 
             void setSamples(uint32_t samples) override { m_wantedSamples.store(samples, std::memory_order_relaxed); }
 
+            void setNative(uint32_t width, uint32_t height, uint32_t samples) override
+            {
+                const uint64_t size = width == 0u ? 0u : std::min(width, 8192u) | std::min(height, 8192u) << 16u | static_cast<uint64_t>(std::clamp(std::bit_floor(samples), 1u, 8u)) << 32u;
+                m_wantedNative.store(size, std::memory_order_relaxed);
+            }
+
+            bool drawsNatively() const override { return m_isNative.load(std::memory_order_relaxed); }
+
+            void setSharpArt(bool sharp) override { m_sharpArt.store(sharp, std::memory_order_relaxed); }
+
+            void setTexturePictures(TexturePictures pictures) override
+            {
+                const std::lock_guard<std::mutex> lock(m_picturesMutex);
+                m_texturePictures = std::move(pictures);
+                m_newTexturePictures.store(true, std::memory_order_relaxed);
+            }
+
             double secondsWaitingForGpu() const override { return static_cast<double>(m_gpuWaitNs.load(std::memory_order_relaxed)) / 1.0e9; }
             double secondsOfGpu() const override { return m_gpuSeconds.load(std::memory_order_relaxed); }
 
@@ -344,6 +394,11 @@ namespace ps2gs
                 waitIdle();
                 std::lock_guard<std::mutex> lock(m_mutex);
                 Util::register_thread_index(0u);
+                if (m_native)
+                {
+                    m_native->flush();
+                    m_native->reset();
+                }
                 m_gs.reset_context_state();
             }
 
@@ -374,7 +429,7 @@ namespace ps2gs
                 }
                 std::lock_guard<std::mutex> lock(m_mutex);
                 enterStream();
-                m_gs.gif_transfer(0u, data, size);
+                processPacket(data, size);
             }
 
             void writeRegister(uint8_t address, uint64_t value) override
@@ -389,6 +444,17 @@ namespace ps2gs
                 std::lock_guard<std::mutex> lock(m_mutex);
                 enterStream();
                 processRegister(address, value);
+            }
+
+            void endPicture() override
+            {
+                if (m_async.load(std::memory_order_acquire))
+                {
+                    enqueue(Item{Item::Kind::Nothing}, nullptr, 0u);
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(m_mutex);
+                enterStream();
             }
 
             void transferData(const uint8_t *data, uint32_t sizeBytes) override
@@ -408,6 +474,11 @@ namespace ps2gs
                 waitIdle();
                 std::lock_guard<std::mutex> lock(m_mutex);
                 enterStream();
+                if (m_nativeSize != 0u)
+                {
+                    m_native->memory().download(destination, maxBytes);
+                    return maxBytes;
+                }
                 const uint32_t quadwords = maxBytes / 16u;
                 m_gs.read_transfer_fifo(destination, quadwords);
                 if (maxBytes % 16u != 0u)
@@ -507,17 +578,22 @@ namespace ps2gs
                 return m_share == shared;
             }
 
-            bool takeShared(SharedPicture &picture) override
+            bool takeShared(SharedPicture &picture, int each) override
             {
                 // The window asks many times for each picture, and a turn with the thread that draws can take longer than a refresh of the
                 // monitor: this only looks at which captures the GPU has finished.
                 const std::lock_guard<std::mutex> lock(m_captureMutex);
+                std::array<Capture *, kCaptures> waiting{}; // from the oldest one
+                int count = 0;
                 for (Capture &candidate : m_captures)
                 {
                     const bool newer = !candidate.drawing && candidate.shared && candidate.fence && (m_complete == nullptr || candidate.tick > m_complete->tick);
                     if (newer && candidate.fence.get() != m_waitedFor.load(std::memory_order_acquire) && candidate.fence->wait_timeout(0u))
-                        m_complete = &candidate;
+                        waiting[static_cast<size_t>(count++)] = &candidate;
                 }
+                std::sort(waiting.begin(), waiting.begin() + count, [](const Capture *a, const Capture *b) { return a->tick < b->tick; });
+                if (const int next = m_pacer.next(count, each); next >= 0)
+                    m_complete = waiting[static_cast<size_t>(next)];
                 if (m_complete == nullptr || !m_complete->shared || !m_complete->image)
                     return false;
                 Capture &slot = *m_complete;
@@ -529,6 +605,7 @@ namespace ps2gs
                 picture.height = slot.height;
                 picture.tick = slot.tick;
                 picture.flips = slot.flips;
+                picture.drawnAt = slot.drawnAt;
                 std::memcpy(picture.device.data(), m_device.get_device_features().vk11_props.deviceUUID, picture.device.size());
                 return true;
             }
@@ -575,6 +652,48 @@ namespace ps2gs
                 return m_device.get_pipeline_cache_data(compiled.data(), size) && m_shaders.save(compiled);
             }
 
+            // The ways of drawing natively that were ever needed (NativeGs::ways), next to those programs: a number in each line.
+            void loadWays(const std::filesystem::path &shaders)
+            {
+                m_waysPath = shaders;
+                m_waysPath += ".ways";
+                std::ifstream file(m_waysPath);
+                file >> std::hex;
+                for (uint32_t way; file >> way;)
+                    m_knownWays.insert(way);
+            }
+
+            // Those of the file and those of this run.
+            std::vector<uint32_t> allWays(const NativeGs &native) const
+            {
+                std::set<uint32_t> all = m_knownWays;
+                for (const uint32_t way : native.ways())
+                    all.insert(way);
+                return {all.begin(), all.end()};
+            }
+
+            void saveWays()
+            {
+                const NativeGs *const native = m_drawsNatively.load(std::memory_order_acquire);
+                if (native == nullptr)
+                    return;
+                const std::vector<uint32_t> all = allWays(*native);
+                if (all.size() == std::exchange(m_savedWays, all.size()) || all.size() == m_knownWays.size())
+                    return;
+                std::ofstream file(m_waysPath, std::ios::trunc);
+                file << std::hex;
+                for (const uint32_t way : all)
+                    file << way << '\n';
+            }
+
+            void warmUp()
+            {
+                const auto start = std::chrono::steady_clock::now();
+                const std::vector<uint32_t> ways = allWays(*m_native);
+                m_native->warmUp(ways);
+                std::fprintf(stderr, "[native] %zu ways of drawing ready in %.0f ms\n", ways.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            }
+
             // The programs that the driver compiles as the game asks for them, kept for the next time.
             void keepShaders()
             {
@@ -591,6 +710,7 @@ namespace ps2gs
                     {
                         lock.unlock();
                         saveShaders();
+                        saveWays();
                         lock.lock();
                     }
                     asked = still;
@@ -652,14 +772,88 @@ namespace ps2gs
                 streamEntry(newVblank(frame, m_capturedTick) ? &frame : nullptr);
             }
 
+            // PS2X_GS_DUMP="prefix;vblank;vblank..." keeps in a file of its own, for each of those vblanks, the GS's memory and registers and
+            // all that it is told in the four that follow, to draw it again as many times and ways as one wants.
+            struct Dump
+            {
+                std::string prefix;
+                std::vector<uint64_t> wanted;
+                std::FILE *file = nullptr;
+                uint32_t left = 0u;
+
+                Dump()
+                {
+                    const char *text = std::getenv("PS2X_GS_DUMP");
+                    std::stringstream parts(text != nullptr ? text : "");
+                    std::getline(parts, prefix, ';');
+                    for (std::string part; std::getline(parts, part, ';');)
+                        wanted.push_back(std::strtoull(part.c_str(), nullptr, 10));
+                }
+
+                void put(uint32_t kind, const void *data, uint32_t bytes)
+                {
+                    if (file == nullptr)
+                        return;
+                    const uint32_t head[2] = {kind, bytes};
+                    std::fwrite(head, 4u, 2u, file);
+                    std::fwrite(data, 1u, bytes, file);
+                }
+            };
+
+            void dumpVblank(const Display &display)
+            {
+                m_dump.put(3u, &display, sizeof(display));
+                if (m_dump.file != nullptr && --m_dump.left == 0u)
+                {
+                    std::fclose(m_dump.file);
+                    m_dump.file = nullptr;
+                }
+                if (m_dump.wanted.empty() || display.tick < m_dump.wanted.front() || m_dump.file != nullptr)
+                    return;
+                m_dump.file = std::fopen((m_dump.prefix + "_" + std::to_string(m_dump.wanted.front()) + ".gsd").c_str(), "wb");
+                m_dump.wanted.erase(m_dump.wanted.begin());
+                m_dump.left = 4u;
+                const bool native = m_nativeSize != 0u;
+                if (!native)
+                    m_gs.flush();
+                m_dump.put(4u, native ? m_native->memory().data() : m_gs.map_vram_read(0u, NativeMemory::kBytes), NativeMemory::kBytes);
+                eachRegister([this, native](uint8_t address, uint64_t value)
+                             {
+                                 const uint64_t pair[2] = {address, native ? m_native->registerValue(address) : value};
+                                 m_dump.put(1u, pair, sizeof(pair));
+                             });
+            }
+
+            void processPacket(const uint8_t *data, uint32_t sizeBytes)
+            {
+                m_dump.put(0u, data, sizeBytes);
+                if (m_nativeSize != 0u)
+                    m_native->packet(data, sizeBytes);
+                else
+                    m_gs.gif_transfer(0u, data, sizeBytes);
+            }
+
             void processRegister(uint8_t address, uint64_t value)
             {
-                if (address < 128u)
+                if (m_dump.file != nullptr)
+                {
+                    const uint64_t pair[2] = {address, value};
+                    m_dump.put(1u, pair, sizeof(pair));
+                }
+                if (m_nativeSize != 0u)
+                    m_native->writeRegister(address, value);
+                else if (address < 128u)
                     m_gs.write_register(static_cast<ParallelGS::RegisterAddr>(address), value);
             }
 
             void processImage(const uint8_t *data, uint32_t sizeBytes)
             {
+                m_dump.put(2u, data, sizeBytes);
+                if (m_nativeSize != 0u)
+                {
+                    m_native->image(data, sizeBytes);
+                    return;
+                }
                 // The GIF's IMAGE mode, whose tag counts at most 0x7FFF quadwords.
                 const uint32_t quadwords = sizeBytes / 16u;
                 for (uint32_t done = 0u; done < quadwords;)
@@ -779,13 +973,15 @@ namespace ps2gs
                             {
                             case Item::Kind::Packet:
                                 if (item.size != 0u)
-                                    m_gs.gif_transfer(0u, data, item.size);
+                                    processPacket(data, item.size);
                                 break;
                             case Item::Kind::Register:
                                 processRegister(item.address, item.value);
                                 break;
                             case Item::Kind::Image:
                                 processImage(data, item.size);
+                                break;
+                            case Item::Kind::Nothing:
                                 break;
                             }
                         }
@@ -811,11 +1007,12 @@ namespace ps2gs
                             const double waitedMs = static_cast<double>(m_producerWaitNs.exchange(0u)) / 1.0e6;
                             const uint64_t gpuWaitNs = m_gpuWaitNs.load(std::memory_order_relaxed);
                             std::fprintf(stderr,
-                                         "[gpusubmit] items/s=%.0f MB/s=%.1f busy=%.0f%% producer-wait ms/s=%.0f gpu-wait ms/s=%.0f\n",
+                                         "[gpusubmit] items/s=%.0f MB/s=%.1f busy=%.0f%% producer-wait ms/s=%.0f gpu-wait ms/s=%.0f pictures/s=%.1f without-room/s=%.1f\n",
                                          static_cast<double>(items) / seconds,
                                          static_cast<double>(bytes) / (1024.0 * 1024.0) / seconds,
                                          100.0 * static_cast<double>(busyNs) / 1.0e9 / seconds, waitedMs / seconds,
-                                         static_cast<double>(gpuWaitNs - gpuWaitedNs) / 1.0e6 / seconds);
+                                         static_cast<double>(gpuWaitNs - gpuWaitedNs) / 1.0e6 / seconds,
+                                         m_kept.exchange(0u) / seconds, m_noRoom.exchange(0u) / seconds);
                             gpuWaitedNs = gpuWaitNs;
                             if (m_gpuStats)
                                 printGpuStats(seconds);
@@ -859,6 +1056,15 @@ namespace ps2gs
             // PS2X_GFX_STATS=2: what the GPU did, by kind of work.
             void printGpuStats(double seconds)
             {
+                if (m_nativeSize != 0u)
+                {
+                    const NativeGs::Counters now = m_native->counters(), before = std::exchange(m_nativeCounted, now);
+                    const double worked = m_gpuSeconds.load(std::memory_order_relaxed), spent = worked - std::exchange(m_nativeWorked, worked);
+                    std::fprintf(stderr, "[native] each second: pictures %.0f, triangles %.0f, draws %.0f, passes %.0f, new textures %.0f, read back %.0f; card %.0f ms. Odd: %s\n",
+                                 (now.pictures - before.pictures) / seconds, (now.triangles - before.triangles) / seconds, (now.draws - before.draws) / seconds, (now.passes - before.passes) / seconds,
+                                 (now.texturesMade - before.texturesMade) / seconds, (now.broughtBack - before.broughtBack) / seconds, spent * 1000.0 / seconds, m_native->oddities().c_str());
+                    return;
+                }
                 static constexpr std::array<const char *, static_cast<size_t>(ParallelGS::TimestampType::Count)> kNames = {
                     "uploads", "vram-copies", "palettes", "textures", "setup", "binning", "shading", "readbacks", "vsync"};
                 const ParallelGS::FlushStats done = m_gs.consume_flush_stats();
@@ -894,7 +1100,7 @@ namespace ps2gs
             }
 
             // Copies `picture` to the image of `slot`, which others can open.
-            bool captureShared(Capture &slot, const Vulkan::Image &picture)
+            bool captureShared(Capture &slot, const Vulkan::Image &picture, const VkOffset2D &from)
             {
                 if (!slot.image || slot.image->get_width() != slot.width || slot.image->get_height() != slot.height)
                 {
@@ -921,7 +1127,8 @@ namespace ps2gs
                                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
                 cmd->image_barrier(*slot.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                    VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                cmd->copy_image(*slot.image, picture);
+                constexpr VkImageSubresourceLayers kWhole = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+                cmd->copy_image(*slot.image, picture, {}, {from.x, from.y, 0}, {slot.width, slot.height, 1u}, kWhole, kWhole);
                 cmd->release_image_barrier(*slot.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                                            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 cmd->image_barrier(picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
@@ -934,6 +1141,18 @@ namespace ps2gs
             void capture(const Display &display)
             {
                 m_capturedTick = display.tick;
+                const uint32_t pages = static_cast<uint32_t>(display.dispfb1 & 0x1FFu) | (static_cast<uint32_t>(display.dispfb2 & 0x1FFu) << 16u);
+                if (std::exchange(m_shownPages, pages) != pages)
+                    m_flips.fetch_add(1u, std::memory_order_relaxed);
+                if (const uint64_t size = m_wantedNative.load(std::memory_order_relaxed); size != m_nativeSize)
+                    changeWay(size);
+                if (!m_dump.prefix.empty())
+                    dumpVblank(display);
+                if (m_nativeSize != 0u)
+                {
+                    captureNative(display);
+                    return;
+                }
                 if (const uint32_t samples = m_wantedSamples.load(std::memory_order_relaxed); samples != m_samples)
                 {
                     m_gs.flush();
@@ -981,10 +1200,140 @@ namespace ps2gs
                 for (int i = 0; i < static_cast<int>(ParallelGS::TimestampType::Count); ++i)
                     worked += m_gs.get_accumulated_timestamps(static_cast<ParallelGS::TimestampType>(i));
                 m_gpuSeconds.store(worked, std::memory_order_relaxed);
-                if (!scanout.image)
-                    return;
+                if (scanout.image)
+                    keep(display, *scanout.image, {{0, 0}, {scanout.image->get_width(), scanout.image->get_height()}});
+            }
 
-                Capture *slot = nullptr; // the oldest: the others may still be on their way
+            // From one way of drawing to the other, between two pictures: the GS's memory and registers go along. What was in the pictures
+            // does not, but games draw them whole each time.
+            void changeWay(uint64_t size)
+            {
+                const bool was = m_nativeSize != 0u;
+                if (size == 0u)
+                {
+                    m_native->flush();
+                    void *const memory = m_gs.map_vram_write(0u, NativeMemory::kBytes);
+                    std::memcpy(memory, m_native->memory().data(), NativeMemory::kBytes);
+                    m_gs.end_vram_write(0u, NativeMemory::kBytes);
+                    eachRegister([this](uint8_t address, uint64_t) { m_gs.write_register(static_cast<ParallelGS::RegisterAddr>(address), m_native->registerValue(address)); });
+                    m_nativeSize = 0u;
+                    m_isNative.store(false, std::memory_order_relaxed);
+                    std::fprintf(stderr, "[gs] drawing as the GS does\n");
+                    return;
+                }
+                const uint32_t width = static_cast<uint32_t>(size) & 0xFFFFu, height = static_cast<uint32_t>(size >> 16u) & 0xFFFFu, samples = static_cast<uint32_t>(size >> 32u);
+                if (!m_native)
+                {
+                    m_native = std::make_unique<NativeGs>();
+                    if (m_factory.has)
+                        m_native->assumeDualSource();
+                    if (!m_native->init(m_device, width, height, samples, this))
+                    {
+                        std::fprintf(stderr, "[gs] this card cannot draw natively\n");
+                        m_native.reset();
+                        m_wantedNative.store(0u, std::memory_order_relaxed);
+                        return;
+                    }
+                    m_drawsNatively.store(m_native.get(), std::memory_order_release);
+                }
+                else
+                    m_native->setSize(width, height, samples);
+                warmUp();
+                if (!was)
+                {
+                    m_gs.flush();
+                    std::memcpy(m_native->memory().data(), m_gs.map_vram_read(0u, NativeMemory::kBytes), NativeMemory::kBytes);
+                    m_native->memory().touchAll();
+                    eachRegister([this](uint8_t address, uint64_t value) { m_native->writeRegister(address, value); });
+                }
+                m_nativeSize = size;
+                m_isNative.store(true, std::memory_order_relaxed);
+                std::fprintf(stderr, "[gs] drawing natively at %ux%u, %u samples\n", width, height, samples);
+            }
+
+            template <typename Each>
+            void eachRegister(const Each &each)
+            {
+                const ParallelGS::RegisterState state = m_gs.get_register_state();
+                each(0x1Au, state.prmodecont.bits);
+                each(0x00u, state.prim.bits);
+                each(0x1Cu, state.texclut.bits);
+                each(0x22u, state.scanmsk.bits);
+                each(0x3Bu, state.texa.bits);
+                each(0x3Du, state.fogcol.bits);
+                each(0x44u, state.dimx.bits);
+                each(0x45u, state.dthe.bits);
+                each(0x46u, state.colclamp.bits);
+                each(0x49u, state.pabe.bits);
+                each(0x50u, state.bitbltbuf.bits);
+                each(0x51u, state.trxpos.bits);
+                each(0x52u, state.trxreg.bits);
+                for (uint8_t i = 0u; i < 2u; ++i)
+                {
+                    const ParallelGS::ContextState &context = state.ctx[i];
+                    each(0x06u + i, context.tex0.bits);
+                    each(0x08u + i, context.clamp.bits);
+                    each(0x14u + i, context.tex1.bits);
+                    each(0x18u + i, context.xyoffset.bits);
+                    each(0x34u + i, context.miptbl_1_3.bits);
+                    each(0x36u + i, context.miptbl_4_6.bits);
+                    each(0x40u + i, context.scissor.bits);
+                    each(0x42u + i, context.alpha.bits);
+                    each(0x47u + i, context.test.bits);
+                    each(0x4Au + i, context.fba.bits);
+                    each(0x4Cu + i, context.frame.bits);
+                    each(0x4Eu + i, context.zbuf.bits);
+                }
+            }
+
+            void captureNative(const Display &display)
+            {
+                const bool first = (display.pmode & 1u) != 0u && isSetUp(display.display1, display.dispfb1);
+                const bool second = (display.pmode & 2u) != 0u && isSetUp(display.display2, display.dispfb2);
+                const uint64_t shown = first || !second ? display.dispfb1 : display.dispfb2, size = usableDisplay(first || !second ? display.display1 : display.display2);
+                const uint32_t across = static_cast<uint32_t>(shown >> 9u) & 0x3Fu;
+                const Vulkan::ImageHandle picture = m_native->picture(static_cast<uint32_t>(shown) & 0x1FFu, across, static_cast<uint32_t>(shown >> 15u) & 0x1Fu);
+                m_native->submit(nullptr);
+                if (m_newTexturePictures.load(std::memory_order_relaxed))
+                {
+                    const std::lock_guard<std::mutex> lock(m_picturesMutex);
+                    m_newTexturePictures.store(false, std::memory_order_relaxed);
+                    m_native->setTexturePictures(m_texturePictures);
+                }
+                m_native->setSharp(m_sharpArt.load(std::memory_order_relaxed));
+                m_gpuSeconds.store(m_native->secondsOfGpu(), std::memory_order_relaxed);
+                if (picture && (first || second))
+                {
+                    // What part of it goes to the screen. Films have half of the lines, and the console shows them all in each of its two fields.
+                    const uint32_t columns = (static_cast<uint32_t>(size >> 32u & 0xFFFu) + 1u) / (static_cast<uint32_t>(size >> 23u & 0xFu) + 1u);
+                    const uint32_t lines = (static_cast<uint32_t>(size >> 44u & 0x7FFu) + 1u) / (static_cast<uint32_t>(size >> 27u & 3u) + 1u) / ((display.smode2 & 3u) == 3u ? 2u : 1u);
+                    const float wide = static_cast<float>(picture->get_width()) / static_cast<float>(across * 64u), tall = static_cast<float>(picture->get_height()) / NativeGs::kLines;
+                    const auto part = [](uint32_t from, uint32_t count, float scale, uint32_t all) -> std::pair<uint32_t, uint32_t>
+                    {
+                        const uint32_t start = std::min(static_cast<uint32_t>(static_cast<float>(from) * scale + 0.5f), all - 1u);
+                        return {start, std::clamp(static_cast<uint32_t>(static_cast<float>(count) * scale + 0.5f), 1u, all - start)};
+                    };
+                    const auto [left, width] = part(static_cast<uint32_t>(shown >> 32u) & 0x7FFu, columns, wide, picture->get_width());
+                    const auto [top, height] = part(static_cast<uint32_t>(shown >> 43u) & 0x7FFu, lines, tall, picture->get_height());
+                    keep(display, *picture, {{static_cast<int32_t>(left), static_cast<int32_t>(top)}, {width, height}});
+                }
+                m_device.next_frame_context();
+            }
+
+            void signal(uint8_t address, uint64_t value) override
+            {
+                if (address == 0x60u)
+                    on_signal(value);
+                else if (address == 0x61u)
+                    on_finish(value);
+                else
+                    on_label(value);
+            }
+
+            // Puts a finished picture where the window can take it.
+            void keep(const Display &display, const Vulkan::Image &picture, const VkRect2D &part)
+            {
+                Capture *slot = nullptr; // the oldest: the others may still be on their way, or in line for the window
                 {
                     const std::lock_guard<std::mutex> lock(m_captureMutex);
                     for (Capture &candidate : m_captures)
@@ -993,6 +1342,9 @@ namespace ps2gs
                         if (free && (slot == nullptr || candidate.tick < slot->tick))
                             slot = &candidate;
                     }
+                    ++m_kept;
+                    if (!slot || (m_complete != nullptr && slot->shared && slot->tick > m_complete->tick))
+                        ++m_noRoom;
                     if (!slot)
                         return;
                     slot->drawing = true;
@@ -1007,15 +1359,13 @@ namespace ps2gs
                 if (slot->fence)
                     slot->fence->wait();
                 slot->tick = display.tick;
-                const uint32_t pages = static_cast<uint32_t>(display.dispfb1 & 0x1FFu) | (static_cast<uint32_t>(display.dispfb2 & 0x1FFu) << 16u);
-                if (std::exchange(m_shownPages, pages) != pages)
-                    m_flips.fetch_add(1u, std::memory_order_relaxed);
                 slot->flips = m_flips.load(std::memory_order_relaxed);
-                slot->width = scanout.image->get_width();
-                slot->height = scanout.image->get_height();
+                slot->width = part.extent.width;
+                slot->height = part.extent.height;
                 const bool second = (display.pmode & 1u) == 0u;
                 slot->displayFbp = static_cast<uint32_t>((second ? display.dispfb2 : display.dispfb1) & 0x1FFu);
-                slot->shared = m_share && captureShared(*slot, *scanout.image);
+                slot->drawnAt = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                slot->shared = m_share && captureShared(*slot, picture, part.offset);
                 if (slot->shared)
                 {
                     finished();
@@ -1032,13 +1382,13 @@ namespace ps2gs
                 }
 
                 auto cmd = m_device.request_command_buffer();
-                cmd->image_barrier(*scanout.image, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+                cmd->image_barrier(picture, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
                                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-                cmd->copy_image_to_buffer(*slot->buffer, *scanout.image, 0u, {}, {slot->width, slot->height, 1u}, 0u, 0u,
+                cmd->copy_image_to_buffer(*slot->buffer, picture, 0u, {part.offset.x, part.offset.y, 0}, {slot->width, slot->height, 1u}, 0u, 0u,
                                           {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u});
                 // The renderer keeps some of these images to deinterlace with, in the layout it left them.
-                cmd->image_barrier(*scanout.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                cmd->image_barrier(picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, 0,
                                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
                 cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
@@ -1055,10 +1405,29 @@ namespace ps2gs
             bool m_keeperStopping = false;
 
             // Declared so the GS goes first and the device before its context.
+            WithDualSource m_factory;
             Vulkan::Context m_context;
             Vulkan::Device m_device;
-            std::array<Capture, 6> m_captures; // being drawn, newest, complete, shown, and those the window has not let go of
+            static constexpr size_t kCaptures = 8u; // being drawn, in line, shown, and those that the window has not let go of
+            std::array<Capture, kCaptures> m_captures;
+            ps2_host::PicturePacer m_pacer; // under m_captureMutex
+            std::mutex m_picturesMutex;
+            TexturePictures m_texturePictures;
+            std::atomic<bool> m_newTexturePictures{false};
+            std::atomic<bool> m_sharpArt{false};
+            std::atomic<uint32_t> m_kept{0u}, m_noRoom{0u}; // pictures, and those that took the place of one that nobody had seen, or had none
             ParallelGS::GSInterface m_gs;
+            std::unique_ptr<NativeGs> m_native;      // the other way of drawing
+            std::atomic<const NativeGs *> m_drawsNatively{nullptr}; // the same for whoever keeps what it learns
+            std::filesystem::path m_waysPath;
+            std::set<uint32_t> m_knownWays; // from the file
+            size_t m_savedWays = 0u;
+            uint64_t m_nativeSize = 0u;              // width, height and samples when that is the way; see setNative
+            std::atomic<bool> m_isNative{false};     // the same for the other threads
+            std::atomic<uint64_t> m_wantedNative{0u};
+            NativeGs::Counters m_nativeCounted;
+            Dump m_dump;
+            double m_nativeWorked = 0.0;
 
             std::mutex m_mutex;
             std::atomic<uint32_t> m_waitingForTurn{0u}; // see lockInTurn

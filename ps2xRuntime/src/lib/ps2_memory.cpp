@@ -4,16 +4,34 @@
 #include "ps2_watched_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/ps2_gfx_thread.h"
+#include "runtime/ps2_local_to_host.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include "ps2_path3_queue.h"
+#include "ps2_dma_watch.h"
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+namespace
+{
+    // The registers of the DMA from the scratchpad to the memory, found once: the map keeps each of them in its place until it is emptied.
+    // Bully puts its drawing lists together in the scratchpad and moves them out in some three thousand pieces for each picture.
+    struct FromScratchpad
+    {
+        const PS2Memory *owner = nullptr;
+        uint32_t *chcr = nullptr, *madr = nullptr, *qwc = nullptr, *sadr = nullptr, *stat = nullptr, *stallAddress = nullptr;
+        const uint32_t *control = nullptr;
+    };
+    FromScratchpad g_fromScratchpad;
+}
 
 namespace
 {
@@ -118,6 +136,23 @@ namespace
     }
 
     constexpr uint32_t kGsCsrRegOffset = 0x1000u;
+    constexpr uint32_t kVif1Stat = 0x10003C00u;
+    constexpr uint32_t kVif1StatFdr = 1u << 23u; // its FIFO goes from the GS to memory
+
+    std::mutex s_localToHostMutex;
+    std::unordered_map<const PS2Memory *, std::function<uint32_t(uint8_t *, uint32_t)>> s_localToHost;
+
+    void readLocalToHost(const PS2Memory &memory, uint8_t *destination, uint32_t bytes)
+    {
+        std::function<uint32_t(uint8_t *, uint32_t)> read;
+        {
+            const std::lock_guard<std::mutex> lock(s_localToHostMutex);
+            if (const auto found = s_localToHost.find(&memory); found != s_localToHost.end())
+                read = found->second;
+        }
+        const uint32_t got = read ? std::min(read(destination, bytes), bytes) : 0u;
+        std::memset(destination + got, 0, bytes - got);
+    }
 
     // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
     // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
@@ -259,6 +294,15 @@ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y,
     return basePage * 2048 + y * strideBytes + x * 4;
 }
 
+void ps2gs::setLocalToHost(const PS2Memory &memory, std::function<uint32_t(uint8_t *, uint32_t)> read)
+{
+    const std::lock_guard<std::mutex> lock(s_localToHostMutex);
+    if (read)
+        s_localToHost[&memory] = std::move(read);
+    else
+        s_localToHost.erase(&memory);
+}
+
 PS2Memory::PS2Memory()
     : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
 {
@@ -382,6 +426,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        g_fromScratchpad = {};
         m_gifStatCache = nullptr;
         m_fromIpuChcrCache = nullptr;
 
@@ -895,6 +940,16 @@ __m128i PS2Memory::read128(uint32_t address)
     const bool scratch = isScratchpad(address);
     uint32_t physAddr = translateAddress(address);
 
+    if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO: what the GS sends back
+    {
+        alignas(16) uint8_t fifoData[16] = {};
+        if ((m_ioRegisters[kVif1Stat] & kVif1StatFdr) != 0u)
+        {
+            ps2gfx::waitIdle(*this);
+            readLocalToHost(*this, fifoData, sizeof(fifoData));
+        }
+        return _mm_load_si128(reinterpret_cast<const __m128i *>(fifoData));
+    }
     if (!scratch && physAddr == 0x10007000u) // IPU_out_FIFO
     {
         alignas(16) uint8_t fifoData[16];
@@ -1209,6 +1264,53 @@ void PS2Memory::write128(uint32_t address, __m128i value)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if ((address & 0xFFFFFF0Fu) == 0x1000D000u)
+    {
+        FromScratchpad &dma = g_fromScratchpad;
+        if (dma.owner != this)
+        {
+            if (const auto control = m_ioRegisters.find(0x1000E000u); control != m_ioRegisters.end())
+                dma = {this, &m_ioRegisters[0x1000D000u], &m_ioRegisters[0x1000D010u], &m_ioRegisters[0x1000D020u], &m_ioRegisters[0x1000D080u],
+                       &m_ioRegisters[0x1000E010u], &m_ioRegisters[0x1000E020u], &control->second};
+        }
+        if (dma.owner == this)
+        {
+            switch (address & 0xF0u)
+            {
+            case 0x10u: *dma.madr = value; return true;
+            case 0x20u: *dma.qwc = value; return true;
+            case 0x80u: *dma.sadr = value; return true;
+            case 0x00u:
+            {
+                // One block, all of it where it has to be; anything else goes the long way below.
+                const uint32_t to = *dma.madr & 0x7FFFFFF0u, from = *dma.sadr & 0x3FF0u, bytes = (*dma.qwc & 0xFFFFu) * 16u;
+                if ((value & 0x10Cu) != 0x100u || (*dma.control & 1u) == 0u || to > PS2_RAM_SIZE - bytes || from + bytes > PS2_SCRATCHPAD_SIZE)
+                    break;
+                m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+                std::memcpy(m_rdram + to, m_scratchpad + from, bytes);
+                markModified(to, bytes);
+                *dma.madr = (to + bytes) & 0x7FFFFFF0u;
+                *dma.qwc = 0u;
+                *dma.sadr = (from + bytes) & 0x3FF0u;
+                *dma.chcr = value & ~0x100u;
+                const uint32_t status = *dma.stat | 1u << 8u;
+                *dma.stat = (status & (status >> 16u) & 0x3FFu) != 0u ? status | 1u << 31u : status & ~(1u << 31u);
+                if ((ps2_dma::handledCauses.load(std::memory_order_relaxed) & 1u << 8u) != 0u)
+                    queueCompletedDmacCause(8u);
+                if (((*dma.control >> 4u) & 3u) == kStallSourceFromSpr)
+                {
+                    if (m_stalledDrainChannel == 0u)
+                        *dma.stallAddress = (to + bytes) & 0x7FFFFFF0u;
+                    else
+                        advanceDmaStallAddress(kStallSourceFromSpr, to + bytes);
+                }
+                return true;
+            }
+            default: break;
+            }
+        }
+    }
+
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -1301,6 +1403,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
         switch (address)
         {
+        case kVif1Stat: // only FDR can be written; from then on there is always something in the FIFO
+            m_ioRegisters[address] = value | ((value & kVif1StatFdr) != 0u ? 16u << 24u : 0u);
+            break;
         case 0x10003C10u:     // VIF1_FBRST
             if (value & 0x1u) // RST
             {
@@ -1431,6 +1536,31 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     static size_t s_chainRoom = 0u;
                     std::vector<uint8_t> chainBuf = ps2gfx::takeBuffer(s_chainRoom);
 
+                    // Its pieces are all over the memory, thousands for each picture, and waiting for the first bytes of each took longer
+                    // than copying it: they are asked for here and copied some pieces later, in the same order.
+                    struct Piece
+                    {
+                        const uint8_t *from;
+                        uint32_t bytes;
+                    };
+                    std::array<Piece, 8> waiting;
+                    size_t firstWaiting = 0u, howMany = 0u, chainBytes = 0u;
+                    const auto copyOldest = [&]()
+                    {
+                        const Piece piece = waiting[firstWaiting++ % waiting.size()];
+                        --howMany;
+                        chainBuf.insert(chainBuf.end(), piece.from, piece.from + piece.bytes);
+                    };
+                    const auto append = [&](const uint8_t *from, uint32_t bytes)
+                    {
+                        for (uint32_t at = 0u; at < std::min(bytes, 1024u); at += 64u)
+                            _mm_prefetch(reinterpret_cast<const char *>(from + at), _MM_HINT_T0);
+                        if (howMany == waiting.size())
+                            copyOldest();
+                        waiting[(firstWaiting + howMany++) % waiting.size()] = {from, bytes};
+                        chainBytes += bytes;
+                    };
+
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
                         const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
@@ -1460,7 +1590,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            append(base2 + src, chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1479,7 +1609,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                         // the tag payload. VIF chains use those bytes for two VIFcodes.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                        append(localBase + tagPhys + 8u, 8u);
                     };
 
                     const bool isVifChannel =
@@ -1492,7 +1622,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     if (m_stalledDrainChannel == channelBase)
                         m_stalledDrainChannel = 0u;
 
-                    while (tagsProcessed < kMaxChainTags && chainBuf.size() < kMaxChainBytes)
+                    while (tagsProcessed < kMaxChainTags && chainBytes < kMaxChainBytes)
                     {
                         const uint32_t currentTagAddr = tagAddr;
                         const bool tagInSPR = isScratchpad(tagAddr);
@@ -1619,6 +1749,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                     }
 
+                    while (howMany != 0u)
+                        copyOldest();
                     if (stalled)
                         m_stalledDrainChannel = channelBase;
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
@@ -2241,7 +2373,20 @@ void PS2Memory::processPendingTransfers()
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
     for (auto &p : m_pendingVif1Transfers)
     {
-        if (!p.chainData.empty())
+        if (vif1ReadsBack && p.chainData.empty() && (m_ioRegisters[kVif1Stat] & kVif1StatFdr) != 0u)
+        {
+            uint8_t *const to = p.fromScratchpad ? m_scratchpad : m_rdram;
+            const uint32_t size = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+            uint32_t at = translateAddress(p.srcAddr) % size;
+            for (uint64_t left = static_cast<uint64_t>(p.qwc) * 16u; left != 0u;)
+            {
+                const uint32_t part = static_cast<uint32_t>(std::min<uint64_t>(left, size - at));
+                readLocalToHost(*this, to + at, part);
+                left -= part;
+                at = (at + part) % size;
+            }
+        }
+        else if (!p.chainData.empty())
         {
             if (defer)
                 job.vif1.push_back(std::move(p.chainData));
@@ -2720,6 +2865,9 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    if (address == 0x1000D000u && g_fromScratchpad.owner == this)
+        return *g_fromScratchpad.chcr;
+
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))

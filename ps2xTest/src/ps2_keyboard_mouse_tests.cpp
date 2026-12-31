@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include "runtime/ps2_aim.h"
 #include "runtime/ps2_host_options.h"
 #include "runtime/ps2_keyboard_mouse.h"
 #include "../../ps2xRuntime/src/lib/Kernel/VBlankPacing.h"
@@ -6,6 +7,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
 
 using namespace ps2_host;
 
@@ -53,6 +58,66 @@ void register_ps2_keyboard_mouse_tests()
             t.Equals(static_cast<int>(axis.take(1.0 / 60.0)), 1, "it should turn as fast as it can");
             const double rest = turned(axis, 60, 1.0 / 60.0);
             t.IsTrue(rest < 0.0 && rest > -static_cast<double>(kCameraTopRate) * 0.15, "and stop shortly after");
+        });
+
+        tc.Run("while he aims the mouse turns the view by itself, and not the stick", [](TestCase &t)
+        {
+            const auto float_bits = [](float value) { uint32_t bits; std::memcpy(&bits, &value, sizeof(bits)); return bits; };
+            const uint32_t wide = float_bits(70.0f), low = float_bits(40.0f), high = float_bits(140.0f);
+            const float speed = mouseSpeed.exchange(1.0f);
+            const auto wait = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+            const auto up = [&](uint32_t view) { return aimMousePitch(low, high, view, 70u, 0u); };
+            up(wide);
+            aimMouseYaw(wide, 70u);
+            t.IsTrue(up(wide) == 0.0f && aimMouseYaw(wide, 70u) == 0.0f, "nothing while it is still");
+            moveMouse(100.0f, -50.0f); // to the right and up
+            wait(10);
+            const KeyboardMousePad aiming = keyboardMousePad();
+            t.IsTrue(aiming.right.x == 128u && aiming.right.y == 128u, "the stick stays where it is");
+            const float pitch = up(wide), now = aimMouseNow(), yaw = aimMouseYaw(wide, 70u);
+            t.IsTrue(std::fabs(yaw + 100.0f * 0.0022f * 57.29578f) < 0.01f, "it turns as much as the mouse moved, whatever the pictures: " + std::to_string(yaw));
+            t.IsTrue(std::fabs(pitch - 50.0f * 0.0022f * 57.29578f / 100.0f) < 0.0001f, "and up, as a part of the way from the lowest to the highest: " + std::to_string(pitch));
+            t.IsTrue(now == pitch && aimMouseNow() == 0.0f, "at once, and not little by little as with a stick");
+            t.IsTrue(up(wide) == 0.0f && aimMouseYaw(wide, 70u) == 0.0f, "only once");
+            moveMouse(100.0f, 0.0f);
+            up(wide);
+            const float closer = aimMouseYaw(float_bits(35.0f), 70u);
+            t.IsTrue(std::fabs(closer - yaw / 2.0f) < 0.01f, "through a sight that makes things twice as big, half of it");
+            moveMouse(100.0f, 0.0f);
+            wait(130);
+            up(wide);
+            t.IsTrue(aimMouseYaw(wide, 70u) == 0.0f, "what it does while nobody asks is not kept for later");
+            moveMouse(0.0f, -50.0f);
+            t.IsTrue(aimMousePitch(low, high, wide, 70u, 1u) == -pitch, "the option of the game that turns it upside down counts as well");
+            aimMouseYaw(wide, 70u);
+            // Walking, the camera that follows him: degrees, and metres up and down.
+            moveMouse(100.0f, 50.0f);
+            std::vector<uint8_t> memory(0x6C7060u);
+            const float around = walkMouseYaw(memory.data()), lower = walkMouseUp(memory.data());
+            t.IsTrue(std::fabs(around - yaw) < 0.0001f, "as far as when he aims: " + std::to_string(around));
+            t.IsTrue(std::fabs(lower - 50.0f * 0.0022f * 3.5f) < 0.0001f, "to look down the camera goes up: " + std::to_string(lower));
+            moveMouse(1.0f, 0.0f);
+            t.IsTrue(walkMouseYaw(memory.data()) < -0.12f && walkMouseUp(memory.data()) == 0.0f, "and the least that it moves counts");
+            // A lock, or a stall of the fair: the camera still follows him, but the mouse is for the game being played.
+            const uint32_t game = 0x100000u;
+            std::memcpy(memory.data() + 0x5E6E6Cu, &game, sizeof(game));
+            moveMouse(100.0f, 0.0f);
+            t.IsTrue(walkMouseYaw(memory.data()) < 0.0f, "while it has not begun he still looks around");
+            memory[game + 4u] = 1u;
+            wait(130);
+            moveMouse(100.0f, 0.0f);
+            t.IsTrue(walkMouseYaw(memory.data()) == 0.0f && walkMouseUp(memory.data()) == 0.0f, "the camera does not take it");
+            t.IsTrue(keyboardMousePad().right.x > 128u, "and it moves the stick");
+            for (int i = 0; i < 60; ++i, wait(7))
+                keyboardMousePad();
+            wait(130);
+            moveMouse(100.0f, 0.0f);
+            const KeyboardMousePad walking = keyboardMousePad();
+            t.IsTrue(walking.right.x > 128u, "and when he puts it down the mouse is the stick again");
+            wait(10);
+            for (int i = 0; i < 60; ++i, wait(7))
+                keyboardMousePad();
+            mouseSpeed = speed;
         });
 
         tc.Run("the direction keys move the stick", [](TestCase &t)

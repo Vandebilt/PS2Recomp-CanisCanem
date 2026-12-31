@@ -61,8 +61,8 @@ namespace
         uint32_t ft;
         uint32_t result;
         // 0: must match exactly.
-        // 1: the hardware does not round to nearest (ADD.S and MUL.S drop the low bits, the divide unit has its
-        //    own rule); rounding is not emulated, so the row differs in the last mantissa bit.
+        // 1: the multiplier of the hardware is one short in the last bit of some products, 1.0 * x among them, and the divide unit
+        //    has a rule of its own for some roots; that is not emulated.
         // 2: an ADD.S/SUB.S/MUL.S operand has exponent 0 and a non-zero mantissa. The hardware reads it as
         //    zero; the fast path does not look for it. Not checked.
         int known;
@@ -104,6 +104,8 @@ void register_ps2_float_semantics_tests()
     {
         tc.Run("FPU results match the PS2 hardware results from ps2autotests", [](TestCase &t)
         {
+            const unsigned control = _mm_getcsr();
+            _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO); // as the thread of the game goes
             for (const HardwareVector &v : kHardwareVectors)
             {
                 if (v.known == 2)
@@ -119,6 +121,25 @@ void register_ps2_float_semantics_tests()
                     t.Equals(got, v.result, describe(v, got));
                 }
             }
+            _mm_setcsr(control);
+        });
+
+        tc.Run("sums drop the digits that do not fit, and quotients and roots go to the nearest number", [](TestCase &t)
+        {
+            const unsigned control = _mm_getcsr();
+            _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO);
+            const float least = floatOf(0x33800000u); // 2^-24
+            t.Equals(bitsOf(FPU_ADD_S(1.0f, least * 1.5f)), 0x3F800000u, "1 and three quarters of its last digit are 1, not the next number");
+            t.Equals(bitsOf(FPU_SUB_S(1.0f, least * 0.5f)), 0x3F800000u, "half of the last digit is dropped before it is taken away");
+            t.Equals(bitsOf(FPU_SUB_S(1.0f, 1.0e-30f)), 0x3F800000u, "and so is something tiny");
+            t.Equals(bitsOf(FPU_SUB_S(1.0f, least)), 0x3F7FFFFFu, "but not a whole digit of what is below 1");
+            t.Equals(bitsOf(FPU_ADD_S(-1.0f, 1.0e-30f)), 0xBF800000u, "either way round");
+            t.Equals(bitsOf(FPU_MUL_S(1.1f, 1.1f)), 0x3F9AE148u, "a product drops them too: the nearest one ends in 9");
+            t.Equals(bitsOf(FPU_DIV_S(1.0f, 3.0f)), 0x3EAAAAABu, "a third goes to the nearest");
+            t.Equals(bitsOf(FPU_SQRT_S(5.0f)), 0x400F1BBDu, "and so does a root");
+            t.Equals(bitsOf(FPU_ADD_S(floatOf(0x7F7FFFFFu), floatOf(0x7F7FFFFFu))), 0x7FFFFFFFu, "what is too much for a PC is not for the console");
+            t.Equals(bitsOf(FPU_MUL_S(3.0e38f, 3.0e38f)), kPlusMax, "and what is too much for both is the most there is");
+            _mm_setcsr(control);
         });
 
         tc.Run("exponent 255 is an ordinary exponent, not Inf or NaN", [](TestCase &t)

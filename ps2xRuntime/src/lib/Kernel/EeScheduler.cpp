@@ -1,11 +1,13 @@
 #include "runtime/ee_fast_registry.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_frame_rate.h"
+#include "runtime/ps2_gfx_thread.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 #include "GuestSwitch.h"
 #include "PreciseWait.h"
+#include "../ps2_dma_watch.h"
 #include "VBlankPacing.h"
 #include "runtime/ps2_scene_camera.h"
 #include "runtime/ps2_host_options.h"
@@ -463,12 +465,10 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         const int64_t sinceMovie = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count() -
                                    ps2_host::movieSeen.load(std::memory_order_relaxed);
         const uint64_t due = sinceMovie < 1000000000ll ? m_eeCycle : ee_pacing::realTimeCycle(m_eeCycle, g_nextVBlankCycle, g_nextVBlankHost, now);
-        // In steps, so that the timers and the IOP go through all of it as if the guest had spent it.
+        // In steps, so that the timers go through all of it as if the guest had spent it. The IOP gets its share below, in batches as always:
+        // a thread of its own that waits for the time to pass runs some sixty instructions each time that it is called to find out.
         while (m_eeCycle < due)
-        {
             advanceGuestCycles(static_cast<uint32_t>(std::min<uint64_t>(due - m_eeCycle, kIopBatchEeCycles)));
-            flushIopCycles();
-        }
     }
     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
     {
@@ -1485,6 +1485,8 @@ int EeScheduler::addIrqHandler(bool dmac,
                                   sp,
                                   true,
                                   append ? ++tail : --head});
+    if (dmac && cause < 32u)
+        ps2_dma::handledCauses.fetch_or(1u << cause, std::memory_order_relaxed);
     return id;
 }
 
@@ -2229,6 +2231,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         completeExternalWait(event.id, event.value, KE_OK);
         break;
     case EeEventType::VBlankEnd:
+        ps2gfx::vblankOver(m_runtime.memory());
         dispatchIrq(false, 3u);
         break;
     case EeEventType::Dmac:

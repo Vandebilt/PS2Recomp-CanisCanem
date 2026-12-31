@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generates C++ for VU1 microprograms captured from a game run (ahead-of-time translation).
+"""Generates C++ for VU1 microprograms of a game (ahead-of-time translation).
 
-The input is a capture written by the VU1 capture hook of the runtime (layout documented in ps2xTest/src/ps2_vu1_tests.cpp,
+The input is the executable of the game, which carries them (see read_executable), or a capture written by the VU1 capture hook of the runtime (layout documented in ps2xTest/src/ps2_vu1_tests.cpp,
 "VU1CAP01"): the micro memory images the game used and the addresses its runs started at. The output is one source file per
 distinct program plus vu1_programs_register.cpp, which defines vu1RegisterGeneratedPrograms(). Compile them into the runtime
 (CMake: -DPS2X_VU1_PROGRAM_SOURCES=<file;file;...>).
@@ -14,7 +14,8 @@ the cycle budget) leaves the function with the complete interpreter state, and t
 
 ps2_vu1_program.h has the run-time side.
 
-Usage: vu1gen.py CAPTURE [CAPTURE...] OUTDIR
+Usage: vu1gen.py EXECUTABLE [--ends PC,PC...] OUTDIR
+       vu1gen.py CAPTURE [CAPTURE...] OUTDIR
        vu1gen.py --random SEED COUNT OUTFILE    (programs for the tests, see ps2xTest/CMakeLists.txt)
 """
 import argparse
@@ -152,7 +153,7 @@ DIRECT_NAMES = {0x30: 'IADD', 0x31: 'ISUB', 0x32: 'IADDI', 0x34: 'IAND', 0x35: '
 SPECIAL_NAMES = {0x30: 'MOVE', 0x31: 'MR32', 0x34: 'LQI', 0x35: 'SQI', 0x36: 'LQD', 0x37: 'SQD', 0x38: 'DIV', 0x39: 'SQRT',
                  0x3A: 'RSQRT', 0x3B: 'WAITQ', 0x3C: 'MTIR', 0x3D: 'MFIR', 0x3E: 'ILWR', 0x3F: 'ISWR', 0x40: 'RNEXT',
                  0x41: 'RGET', 0x42: 'RINIT', 0x43: 'RXOR', 0x64: 'MFP', 0x68: 'XTOP', 0x69: 'XITOP', 0x6C: 'XGKICK',
-                 0x7B: 'WAITP'}
+                 0x7A: 'ERCPR', 0x7B: 'WAITP'}
 
 
 class Lower:
@@ -257,8 +258,11 @@ class Lower:
             self._set(IALU, 1, [], vit)
         elif special == 0x6C:
             self._set(XGKICK, 2, [vis])
+        elif special == 0x7A:
+            self._set(EFU, 12, [], vf_read=(self.fs, lane(self.fsf)))
         elif special >= 0x70:
             self.pipeline = EFU
+            self.wait_p = special == 0x7B
 
     def _set(self, pipeline, latency, vi_reads, vi_write=0, delays=False, vf_read=None, vf_write=None):
         self.pipeline, self.latency, self.delays_branch = pipeline, latency, delays
@@ -317,31 +321,39 @@ def read_pairs(code):
 
 
 # ----------------------------------------------------------------------------------------------------------- analysis
-State = collections.namedtuple('State', 'w1 w2 w3 fdiv fl cl hz bk')
-CLEAN = State(0, 0, 0, 0, 0, 0, 0, 0)
+# cl: bits 0-2 say which of the last three cycles issued a CLIP or an FCSET, bits 3-5 which of them were FCSETs. The clip flags are
+# kept as a history: a CLIP adds its six bits at the bottom, an FCSET a whole value of 24.
+State = collections.namedtuple('State', 'w1 w2 w3 fdiv efu fl cl hz bk')
+CLIP_BITS, FCSET_BITS = 6, 24
+CLEAN = State(0, 0, 0, 0, 0, 0, 0, 0, 0)
 Key = collections.namedtuple('Key', 'pc state pend ka')
 EVENTS = ('mv', 'm1', 'm2', 'm3')
 VI_ALL = (1 << 144) - (1 << 128)
 
-LOWER_OK = set('''NOP LQ SQ ILW ISW IADDIU ISUBIU FCEQ FCAND FCOR FCGET FMEQ FMAND FMOR B BAL JR JALR IBEQ IBNE IBLTZ IBGTZ IBLEZ
-IBGEZ IADD ISUB IADDI IAND IOR MOVE MR32 LQI SQI LQD SQD DIV SQRT RSQRT WAITQ MTIR MFIR ILWR ISWR XTOP XITOP XGKICK'''.split())
+LOWER_OK = set('''NOP LQ SQ ILW ISW IADDIU ISUBIU FCEQ FCSET FCAND FCOR FCGET FMEQ FMAND FMOR B BAL JR JALR IBEQ IBNE IBLTZ IBGTZ IBLEZ
+IBGEZ IADD ISUB IADDI IAND IOR MOVE MR32 LQI SQI LQD SQD DIV SQRT RSQRT WAITQ ERCPR WAITP MFP MTIR MFIR ILWR ISWR XTOP XITOP XGKICK'''.split())
 DIVIDES = ('DIV', 'SQRT', 'RSQRT')
 UNKNOWN = frozenset([None])
 
 
+class TooClose(Exception):
+    """Two FCSETs in flight at once: their values and the one before do not fit in the history. No program of a game does that."""
+
+
 class Info:
     """What the schedule decided about one pair."""
-    __slots__ = ('t', 'commit', 'mac', 'k', 'old')
+    __slots__ = ('t', 'commit', 'commit_p', 'mac', 'k', 'old')
 
     def __init__(self, t):
         self.t = t
         self.commit = False   # the pending divide becomes visible before this pair
+        self.commit_p = False # same for P, the result of the EFU
         self.mac = None       # event a MAC reader sees
-        self.k = 0            # CLIPs issued but not visible yet
+        self.k = 0            # bits of the clip history not visible yet
         self.old = ()         # VI registers a branch reads as they were before the previous pair
 
     def signature(self):
-        return self.t, self.commit, self.mac, self.k, self.old
+        return self.t, self.commit, self.commit_p, self.mac, self.k, self.old
 
 
 class Node:
@@ -350,7 +362,7 @@ class Node:
         self.info = []
         self.succ = []            # (label, node key): label in 'taken', 'fall', 'jr:<pc>', 'poll', 'wait'
         self.total = 0
-        self.commit_end = False
+        self.commit_end = self.commit_p_end = False
         self.xmap = {}
         self.final_src = None
         self.final = 0
@@ -501,9 +513,9 @@ class Program:
         s = node.key.state
         w = {-1: s.w1, -2: s.w2, -3: s.w3}
         events = [(-a, 'm%d' % a) for a in (3, 2, 1) if s.fl >> (a - 1) & 1]
-        clips = [-a for a in (3, 2, 1) if s.cl >> (a - 1) & 1]
+        clips = [(-a, FCSET_BITS if s.cl >> (a + 2) & 1 else CLIP_BITS) for a in (3, 2, 1) if s.cl >> (a - 1) & 1]
         slow = [-a for a in (3, 2, 1) if s.hz >> (a - 1) & 1]
-        divide = s.fdiv or None
+        divide, power = s.fdiv or None, s.efu or None
         t, prev = 0, None
 
         def visible(at):
@@ -517,23 +529,33 @@ class Program:
             t += need
             if p.l.pipeline == FDIV and divide is not None and divide > t:
                 t = divide
+            if p.l.pipeline == EFU and power is not None:
+                t = max(t, power if p.l.wait_p else power - 1)  # the unit is free one cycle before its result is visible
             x = Info(t)
             if divide is not None and divide <= t:
                 x.commit, divide = True, None
+            if power is not None and (power <= t or p.l.pipeline == EFU):  # nothing can read P in the cycle of an EFU operation
+                x.commit_p, power = True, None
             if p.l.op in MAC_READERS:
                 x.mac = visible(t)
             if p.l.op in CLIP_READERS:
-                x.k = sum(1 for when in clips if when + 4 > t)
+                x.k = sum(bits for when, bits in clips if when + 4 > t)
             if p.is_branch:
                 late = s.bk if i == 0 else (prev.l.vi_write if prev.l.delays_branch else 0)
                 if late and late in p.l.vi_reads:
                     x.old = (late,)
             if p.l.name in DIVIDES:
                 divide = t + p.l.latency
+            if p.l.name == 'ERCPR':
+                power = t + p.l.latency
             if p.u.flags:
                 events.append((t, 'e%d' % i))
-            if p.u.kind == 'clip':
-                clips.append(t)
+            if p.l.name == 'FCSET':
+                clips.append((t, FCSET_BITS))  # instead of what a CLIP in the same pair gives
+            elif p.u.kind == 'clip':
+                clips.append((t, CLIP_BITS))
+            if sum(bits for when, bits in clips if when + 3 > t) > 40:
+                raise TooClose('%04X' % p.pc)
             if p.vi_clear:
                 for back in (1, 2, 3):
                     if t - back in w:
@@ -548,19 +570,24 @@ class Program:
         node.commit_end = divide is not None and divide <= t
         if node.commit_end:
             divide = None
+        node.commit_p_end = power is not None and power <= t
+        if node.commit_p_end:
+            power = None
         node.xmap = {'mv': visible(t)}
         for when, src in events:
             if t - when <= 3:
                 node.xmap['m%d' % (t - when)] = src
         node.final_src = events[-1][1] if events else 'mv'
-        node.final = max([t] + [when + 4 for when, _ in events] + [when + 4 for when in clips] + [when + 4 for when in slow] +
-                         ([divide] if divide is not None else []))
+        node.final = max([t] + [when + 4 for when, _ in events] + [when + 4 for when, _ in clips] + [when + 4 for when in slow] +
+                         ([divide] if divide is not None else []) + ([power] if power is not None else []))
 
         def ages(times):
             return sum(1 << (t - when - 1) for when in times if 1 <= t - when <= 3)
         node.last_vi = prev.l.vi_write if prev is not None and prev.l.delays_branch else 0
         node.exit_state = State(w.get(t - 1, 0), w.get(t - 2, 0), w.get(t - 3, 0), divide - t if divide is not None else 0,
-                                ages([when for when, _ in events]), ages(clips), ages(slow), 0)
+                                power - t if power is not None else 0,
+                                ages([when for when, _ in events]),
+                                ages([when for when, _ in clips]) | ages([when for when, bits in clips if bits == FCSET_BITS]) << 3, ages(slow), 0)
 
     def arrive(self, node, pc, pend, ka):
         """Key of the block at pc entered from the end of `node`."""
@@ -640,7 +667,11 @@ class Program:
                     if label == 'poll':
                         src = var
                     elif label == 'wait':
-                        src = self.newest(k) if var == 'mv' else None
+                        # When the transfer ends in a cycle or two the interpreter takes over (see kick_exit), and what a reader
+                        # finds then may be any of the operations in flight, not only the newest one.
+                        if var == 'mv':
+                            now |= {('m%d' % a, kind) for a in (1, 2, 3) if k.state.fl >> (a - 1) & 1} | {('mv', kind)}
+                        src = None
                     else:
                         src = n.xmap.get(var)
                     if src in EVENTS:
@@ -731,9 +762,9 @@ class Program:
             for label, s in n.succ:
                 if label not in ('poll', 'wait'):
                     exits |= {(var, n.xmap.get(var)) for var, _ in live[s]}
-            sig[k] = (k.pc, k.pend, k.ka, tuple(x.signature() for x in n.info), n.total, n.commit_end, tuple(sorted(exits, key=str)),
+            sig[k] = (k.pc, k.pend, k.ka, tuple(x.signature() for x in n.info), n.total, n.commit_end, n.commit_p_end, tuple(sorted(exits, key=str)),
                       n.final if n.end[0] == 'end' else None, tuple(sorted(live[k])), tuple(sorted(needs[k])),
-                      n.exit_state if self.leaves_unknown(n) else None, bool(k.state.fdiv), k.state.bk,
+                      n.exit_state if self.leaves_unknown(n) else None, bool(k.state.fdiv), bool(k.state.efu), k.state.bk,
                       k.state if k.ka and n.pairs[0].l.name == 'XGKICK' else None)
         ids = {}
         cls = {k: ids.setdefault(v, len(ids)) for k, v in sig.items()}
@@ -985,6 +1016,8 @@ class Emitter:
                 return lambda: self.out('acc = %s;' % r if d == 15 else 'acc = _mm_blend_ps(acc, %s, %d);' % (r, d))
             return lambda: self.write_vf(u.write, r, d, 15)
         if u.kind == 'clip':
+            if p.l.name == 'FCSET':
+                return None
             if u.fs == 0:
                 return lambda: self.out('clip <<= 6;')
             self.out('const uint32_t h%d = Program::clipBits(v%d, v%d);' % (i, u.fs, u.ft))
@@ -1030,7 +1063,7 @@ class Emitter:
     def lower(self, i, p, x):
         l = p.l
         name = l.name
-        if name in ('NOP', 'WAITQ', 'B'):
+        if name in ('NOP', 'WAITQ', 'WAITP', 'B'):
             return
         d = comps(l.dest)
         s, t = self.vi(l.vis), self.vi(l.vit)
@@ -1079,7 +1112,7 @@ class Emitter:
         elif name in ('IAND', 'IOR'):
             set_vi(l.vid, '%s %s %s' % (s, '&' if name == 'IAND' else '|', t), False)
         elif name in ('FCEQ', 'FCAND', 'FCOR', 'FCGET'):
-            seen = 'static_cast<uint32_t>(clip%s)' % (' >> %d' % (6 * x.k) if x.k else '')
+            seen = 'static_cast<uint32_t>(clip%s)' % (' >> %d' % x.k if x.k else '')
             imm = l.word & 0xFFFFFF
             if name == 'FCEQ':
                 set_vi(1, '(%s & 0xFFFFFFu) == 0x%06Xu' % (seen, imm), False)
@@ -1090,6 +1123,8 @@ class Emitter:
                 set_vi(1, '(%s & 0x%06Xu) == 0x%06Xu' % (seen, rest, rest), False)
             else:
                 set_vi(l.vit, 'static_cast<int32_t>(%s & 0xFFFu)' % seen, False)
+        elif name == 'FCSET':
+            self.out('clip = (clip << %d) | 0x%06Xu;' % (FCSET_BITS, l.word & 0xFFFFFF))
         elif name in ('FMAND', 'FMOR', 'FMEQ'):
             if name == 'FMAND':
                 if self.g.reader_kinds(self.node.key, i):
@@ -1115,6 +1150,11 @@ class Emitter:
             den = self.lane(l.ft, l.ftf)
             args = ', '.join(([num] if num else []) + [den, 'dp'])
             self.out('qp = Program::%s(%s);' % ({'DIV': 'divide', 'SQRT': 'squareRoot', 'RSQRT': 'divideByRoot'}[name], args))
+        elif name == 'ERCPR':
+            self.out('pp = Program::reciprocal(%s);' % self.lane(l.fs, l.fsf))
+        elif name == 'MFP':
+            if l.write and not p.lower_dropped:
+                self.write_vf(l.write, 'pv', comps(l.write_lanes), 0)
         elif name == 'MTIR':
             if l.vit:
                 self.out('i%d = Program::laneWord<%d>(v%d);' % (l.vit, l.fsf, l.fs))
@@ -1194,7 +1234,7 @@ class Emitter:
             if k.ka:
                 # PATH1 is busy: the pair issues when the transfer ends. Everything in flight has landed by then, or
                 # else the interpreter takes over.
-                rest = max(3, k.state.fdiv)
+                rest = max(3, k.state.fdiv, k.state.efu)
                 self.out('if (kick.end > cyc + %du || kick.live)' % n.info[0].t)
                 self.out('{')
                 self.out('    if (kick.live || kick.end < cyc + %du || kick.end >= limit)' % rest)
@@ -1206,6 +1246,8 @@ class Emitter:
                     self.out('    mv = %s;' % newest)
                 if k.state.fdiv:
                     self.out('    q = qp; di = dp; st |= dp;')
+                if k.state.efu:
+                    self.out('    pv = pp;')
                 self.out('    goto N%d;' % self.ids[succ['wait']])
                 self.out('}')
                 self.out('Program::finish(vu, kick, mem);')
@@ -1218,6 +1260,8 @@ class Emitter:
             self.out('// %04X' % p.pc + (' +%d' % (x.t - (n.info[i - 1].t + 1 if i else 0)) if x.t != (n.info[i - 1].t + 1 if i else 0) else ''))
             if x.commit:
                 self.commit_q()
+            if x.commit_p:
+                self.out('pv = pp;')
             commit = self.upper(i, p)
             # The value a branch in the next pair reads is the one from before this pair's write.
             r = p.l.vi_write if p.l.delays_branch else 0
@@ -1236,9 +1280,13 @@ class Emitter:
                 commit()
         if n.commit_end:
             self.commit_q()
+        if n.commit_p_end:
+            self.out('pv = pp;')
         if kind == 'end':
             if n.exit_state.fdiv:
                 self.commit_q()
+            if n.exit_state.efu:
+                self.out('pv = pp;')
             self.out('cyc += %du;' % n.final)
             self.leave(self.exit_id(CLEAN, self.ka, end=True, last=True), n.end[1])
             self.out('}')
@@ -1290,13 +1338,13 @@ class Emitter:
             words = []
             for board in (state.w1, state.w2, state.w3):
                 words.append('{0x%Xull, 0x%Xull, 0x%Xull}' % (board & MASK64, (board >> 64) & MASK64, board >> 128))
-            head.append('    {{%s}, %d, 0x%X, 0x%X, 0x%X, %d, %s, %s, %s},' % (
-                ', '.join(words), state.fdiv, state.fl, state.cl, state.hz, state.bk, *('true' if x else 'false' for x in (end, pend, last))))
+            head.append('    {{%s}, %d, %d, 0x%X, 0x%X, 0x%X, %d, %s, %s, %s},' % (
+                ', '.join(words), state.fdiv, state.efu, state.fl, state.cl, state.hz, state.bk, *('true' if x else 'false' for x in (end, pend, last))))
         head += ['};', '', 'bool run(VU1Interpreter &vu, uint8_t *mem, uint32_t limit)', '{',
                  '    VU1State &s = Program::state(vu);', '    Program::Kick kick;', '    const __m128 v0 = _mm_loadu_ps(s.vf[0]);']
         head += ['    __m128 v%d = _mm_loadu_ps(s.vf[%d]);' % (r, r) for r in range(1, 32)]
         head += ['    int32_t i%d = static_cast<int16_t>(s.vi[%d]);' % (r, r) for r in range(1, 16)]
-        head += ['    __m128 acc = _mm_loadu_ps(s.acc);', '    __m128 q = _mm_set1_ps(s.q), qp = q, iv = _mm_set1_ps(s.i);',
+        head += ['    __m128 acc = _mm_loadu_ps(s.acc);', '    __m128 q = _mm_set1_ps(s.q), qp = q, pv = _mm_set1_ps(s.p), pp = pv, iv = _mm_set1_ps(s.i);',
                  '    uint64_t clip = Program::clipHistory(vu);',
                  '    uint32_t cyc = 0u, di = s.status & 0x30u, dp = 0u, st = 0u;',
                  '    uint32_t mv = s.mac & 0xFFFFu, m1 = 0u, m2 = 0u, m3 = 0u, lo = 0u;',
@@ -1312,8 +1360,8 @@ class Emitter:
         tail = ['', 'leave:']
         tail += ['    _mm_storeu_ps(s.vf[%d], v%d);' % (r, r) for r in range(1, 32)]
         tail += ['    s.vi[%d] = i%d;' % (r, r) for r in range(1, 16)]
-        tail += ['    _mm_storeu_ps(s.acc, acc);', '    s.q = _mm_cvtss_f32(q);', '    s.i = _mm_cvtss_f32(iv);',
-                 '    const Program::Live live{la, lb, lk, clip, cyc, di, dp, st, {mv, m1, m2, m3}, lo, _mm_cvtss_f32(qp), bkv, xpc, jt};',
+        tail += ['    _mm_storeu_ps(s.acc, acc);', '    s.q = _mm_cvtss_f32(q);', '    s.p = _mm_cvtss_f32(pv);', '    s.i = _mm_cvtss_f32(iv);',
+                 '    const Program::Live live{la, lb, lk, clip, cyc, di, dp, st, {mv, m1, m2, m3}, lo, _mm_cvtss_f32(qp), _mm_cvtss_f32(pp), bkv, xpc, jt};',
                  '    return Program::leave(vu, kExits[x], live, kick, mem);', '}', '}']
         return '\n'.join(head + self.lines + tail)
 
@@ -1352,6 +1400,44 @@ def read_capture(path):
                 (pc,) = struct.unpack_from('<I', state, STATE_PC_OFFSET)
             (resumes if tag == 3 else entries).setdefault(h, set()).add(pc & (CODE_SIZE - 1))
     return [(code, entries.get(h, set()), resumes.get(h, set())) for h, code in codes.items()]
+
+
+def read_executable(path):
+    """The microprograms that an executable carries inside the VIF1 codes that upload them: [(code, {0}, {pc after each end})].
+
+    Better than a capture: every program is there, also those the game uses now and then, and nothing else is in their micro
+    memory. What another program left behind the end of one ends up in the ranges that identify its translation (a JR whose
+    target is not known may go there), which is then not recognised after any other program."""
+    data = open(path, 'rb').read()
+    (table,), (count,) = struct.unpack_from('<I', data, 28), struct.unpack_from('<H', data, 44)
+    programs = []
+    for i in range(count):
+        kind, offset, address, _, size = struct.unpack_from('<IIIII', data, table + 32 * i)
+        if kind != 1:
+            continue
+        at, end = offset, offset + size - 8
+        while at < end:
+            code, upto, pos = bytearray(CODE_SIZE), 0, at
+            while pos < end:
+                (word,) = struct.unpack_from('<I', data, pos)
+                command = word >> 24 & 0x7F
+                if command == 0x4A:  # MPG
+                    first, length = (word & 0xFFFF) * 8, ((word >> 16 & 0xFF) or 256) * 8
+                    if first != upto or first + length > CODE_SIZE or pos + 4 + length > offset + size:
+                        break
+                    code[first:first + length] = data[pos + 4:pos + 4 + length]
+                    upto, pos = first + length, pos + 4 + length
+                elif upto and (word == 0 or command in (0x10, 0x11, 0x13)):  # NOP, FLUSHE, FLUSH, FLUSHA
+                    pos += 4
+                else:
+                    break
+            ends = {pc + 16 for pc in range(0, upto, 8) if struct.unpack_from('<I', code, pc + 4)[0] >> 30 & 1}
+            if ends and max(ends) <= upto:
+                programs.append((bytes(code), {0}, {pc for pc in ends if pc < upto}))
+                at = pos
+            else:
+                at += 4
+    return programs
 
 
 def code_hash(code, ranges):
@@ -1577,11 +1663,11 @@ class RandomProgram:
 
     def lower(self):
         kind = self.r.choice(('nop',) * 9 + ('lq',) * 9 + ('sq',) * 7 + ('move',) * 7 + ('step',) * 7 + ('int',) * 14 + ('mem',) * 7 + ('div',) * 5 +
-                             ('mix',) * 6 + ('clip',) * 7 + ('mac',) * 6 + ('packet',) * 3 + ('top',) * 2)
+                             ('mix',) * 6 + ('clip',) * 7 + ('mac',) * 6 + ('packet',) * 3 + ('top',) * 2 + ('power',) * 4)
         near = self.r.randint(-8, 8)
         if self.stray and self.r.random() < 0.01:
             self.stray = False
-            return self.r.choice((self.op(0x16, vit=self.scratch(), imm=0x3F), self.op(0x11, imm=0x155), self.special(0x42, fs=self.vf())))
+            return self.r.choice((self.op(0x16, vit=self.scratch(), imm=0x3F), self.op(0x15, imm=0x155), self.special(0x42, fs=self.vf())))
         if kind == 'step' and self.moves + self.times > 0x60:
             kind = 'lq'
         if kind == 'lq':
@@ -1606,6 +1692,9 @@ class RandomProgram:
             return self.special(number, 1 << self.r.randrange(4) if number == 0x3E else self.dest(), self.scratch(), self.base())
         if kind == 'div':
             return self.special(self.r.choice((0x38, 0x38, 0x38, 0x39, 0x3A, 0x3B)), self.r.randrange(16), self.vf(), self.vf())
+        if kind == 'power':
+            number = self.r.choice((0x7A, 0x7A, 0x64, 0x64, 0x7B))
+            return self.special(number, self.dest() if number == 0x64 else self.r.randrange(4), self.vf(), self.vf())
         if kind == 'mix':
             if self.r.random() < 0.5:
                 return self.special(0x3C, self.r.randrange(4), self.scratch(), self.vf())
@@ -1613,6 +1702,8 @@ class RandomProgram:
         if kind == 'clip':
             if self.r.random() < 0.3:
                 return self.op(0x1C, vit=self.scratch())
+            if self.r.random() < 0.2:
+                return (0x11 << 25) | self.r.choice((0, 0xFFF, 0xFFFFFF, self.r.randrange(1 << 24)))
             return (self.r.choice((0x10, 0x12, 0x13)) << 25) | self.r.choice((0, 0x3F, 0x820820, 0xFFFFFF, 0xFFFFC0, self.r.randrange(1 << 24)))
         if kind == 'mac':
             return self.op(self.r.choice((0x1A, 0x1A, 0x1A, 0x18, 0x1B)), vit=self.scratch(), vis=self.scratch())
@@ -1632,28 +1723,59 @@ class RandomProgram:
         return bytes(out)
 
 
+class ShortWaits(RandomProgram):
+    """Kicks that wait for the previous one a cycle more each time, with three FMACs in flight: the one whose flags are read
+    right after the kick depends on the wait. Random programs hardly ever get there."""
+    def __init__(self):
+        self.items, self.labels = [], {}
+
+        def add(upper=self.NOP_UPPER, lower=self.NOP_LOWER):
+            self.items.append([upper, lower, None])
+        add(lower=self.immediate(0x08, 12, 0, 0x300))
+        for fill in reversed(range(26)):  # the first one that waits, waits for a single cycle
+            add(lower=self.special(0x6C, fs=12))
+            for _ in range(fill):
+                add()
+            add(15 << 21 | 10 << 6 | 0x2C)  # SUB.xyzw vf10, vf0, vf0: four zeros
+            add(15 << 21 | 11 << 6 | 0x28)  # ADD.xyzw vf11, vf0, vf0: three zeros
+            add(4 << 21 | 12 << 6 | 0x07)   # SUBw.y vf12, vf0, vf0w: negative
+            add(lower=self.special(0x6C, fs=12))
+            add(lower=self.op(0x1B, vit=4))  # FMOR
+            add(lower=0x40 << 25 | 4 << 16 | 5 << 11 | 5 << 6 | 0x30)  # IADD vi5, vi5, vi4: the sum tells, however often it runs
+        add(self.NOP_UPPER | 1 << 30)
+        add()
+
+
 def write_random(seed, count, path):
     """One source file with `count` random programs, their translation and a table of both (see ps2_vu1_tests.cpp)."""
     text = ['// Generated by tools/vu1gen.py --random %d %d. Do not edit.' % (seed, count), '#include "ps2_vu1_program.h"', '',
             '#if defined(PS2X_VU1_TRANSLATED)']
     rows = []
-    for i in range(count):
-        program = RandomProgram(seed * 1000 + i)
-        code = program.code()
-        name, body, summary = translate(code, {0})
+    attempt = -1
+    for i in range(count + 1):
+        while True:
+            attempt += 1
+            program = RandomProgram(seed * 1000 + attempt) if i < count else ShortWaits()
+            code = program.code()
+            try:
+                name, body, summary = translate(code, {0})
+                break
+            except TooClose:
+                continue
         print(summary)
         words = struct.unpack('<%dI' % (len(program.items) * 2), code[:len(program.items) * 8])
         text += ['namespace random%d' % i, '{'] + [line for line in body.split('\n') if line and not line.startswith(('#', '//'))]
         text += ['const uint32_t kImage[] = {%s};' % ', '.join('0x%08X' % w for w in words), '}', '']
         rows.append('    {random%d::kImage, %du, &random%d::%s},' % (i, len(words), i, name))
     text += ['struct VU1RandomProgram', '{', '    const uint32_t *words;', '    uint32_t wordCount;', '    const VU1TranslatedProgram *program;', '};',
-             'extern const VU1RandomProgram vu1RandomPrograms[] = {'] + rows + ['};', 'extern const uint32_t vu1RandomProgramCount = %du;' % count, '#endif', '']
+             'extern const VU1RandomProgram vu1RandomPrograms[] = {'] + rows + ['};', 'extern const uint32_t vu1RandomProgramCount = %du;' % len(rows), '#endif', '']
     write(path, '\n'.join(text))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('paths', nargs='+', metavar='CAPTURE... OUTDIR')
+    parser.add_argument('paths', nargs='+', metavar='EXECUTABLE|CAPTURE... OUTDIR')
+    parser.add_argument('--ends', metavar='PC,...', help='only the programs of an executable whose last end is one of these (hexadecimal)')
     parser.add_argument('--random', nargs=2, type=int, metavar=('SEED', 'COUNT'), help='write random programs to the file OUTDIR instead')
     args = parser.parse_args()
     if args.random:
@@ -1661,7 +1783,15 @@ def main():
         return
     if len(args.paths) < 2:
         parser.error('a capture and an output directory are needed')
-    programs = [program for path in args.paths[:-1] for program in read_capture(path)]
+    programs = []
+    for path in args.paths[:-1]:
+        with open(path, 'rb') as f:
+            executable = f.read(4) == b'\x7fELF'
+        if executable:
+            wanted = {int(pc, 16) for pc in args.ends.split(',')} if args.ends else None
+            programs += [p for p in read_executable(path) if wanted is None or max(p[2]) in wanted]
+        else:
+            programs += read_capture(path)
     write_programs(programs, args.paths[-1])
 
 

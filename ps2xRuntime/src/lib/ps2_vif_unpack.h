@@ -171,6 +171,13 @@ inline void vifUnpackGeneric(const VifUnpack &u)
                 handledFormat = false;
             }
 
+            // Of two numbers the console writes x y x y, and there are microprograms that count on it.
+            if (decoded && handledFormat && components == 2)
+            {
+                decompressed[2] = decompressed[0];
+                decompressed[3] = decompressed[1];
+            }
+
             // Unknown compressed format fallback: preserve legacy raw-copy behavior.
             if (!handledFormat && decoded && !maskEnable && (u.mode == 0u || u.mode == 3u))
             {
@@ -234,7 +241,7 @@ inline void vifUnpackGeneric(const VifUnpack &u)
 namespace vif_unpack
 {
     template <uint32_t Vn, uint32_t Vl, bool Zero>
-    inline __m128i decode(const uint8_t *from, __m128i old)
+    inline __m128i decode(const uint8_t *from, [[maybe_unused]] __m128i old)
     {
         const auto word = [from](size_t offset, size_t bytes)
         {
@@ -246,8 +253,8 @@ namespace vif_unpack
         {
             if constexpr (Vn == 0u)
                 return _mm_set1_epi32(static_cast<int>(word(0u, 4u)));
-            else if constexpr (Vn == 1u) // z and w stay as they were
-                return _mm_castpd_si128(_mm_move_sd(_mm_castsi128_pd(old), _mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(from)))));
+            else if constexpr (Vn == 1u) // x y x y
+                return _mm_shuffle_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(from)), 0x44);
             else if constexpr (Vn == 2u)
                 return _mm_insert_epi32(_mm_castpd_si128(_mm_move_sd(_mm_castsi128_pd(old), _mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(from))))),
                                         static_cast<int>(word(8u, 4u)), 2);
@@ -277,7 +284,7 @@ namespace vif_unpack
             if constexpr (Vn == 0u)
                 return _mm_shuffle_epi32(wide, 0);
             else if constexpr (Vn == 1u)
-                return _mm_blend_epi16(wide, old, 0xF0);
+                return _mm_shuffle_epi32(wide, 0x44);
             else if constexpr (Vn == 2u)
                 return _mm_blend_epi16(wide, old, 0xC0);
             else

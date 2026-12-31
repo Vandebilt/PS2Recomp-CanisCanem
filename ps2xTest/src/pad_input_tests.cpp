@@ -3,7 +3,10 @@
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
 #include "Stubs/Helpers/PadKeyboard.h"
+#include "runtime/ps2_host_vibration.h"
 
+#include <algorithm>
+#include <initializer_list>
 #include <cstring>
 #include <vector>
 #include <cstdint>
@@ -601,6 +604,28 @@ void register_pad_input_tests()
             ps2_stubs::scePadReqIntToStr(rdram.data(), &ctx, nullptr);
             const char *reqStr = reinterpret_cast<const char *>(rdram.data() + kPadDataAddr + 64);
             t.IsTrue(std::string(reqStr).find("COMPLETE") != std::string::npos, "req string should include COMPLETE");
+        });
+
+        tc.Run("what a game asks of the motors of the first controller gets to the one that is plugged in", [](TestCase &t)
+        {
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            R5900Context ctx{};
+            const auto send = [&](void (*call)(uint8_t *, R5900Context *, PS2Runtime *), uint32_t port, std::initializer_list<uint8_t> bytes)
+            {
+                std::copy(bytes.begin(), bytes.end(), rdram.begin() + kPadDataAddr);
+                setRegU32(ctx, 4, port);
+                setRegU32(ctx, 5, 0u);
+                setRegU32(ctx, 6, kPadDataAddr);
+                call(rdram.data(), &ctx, nullptr);
+                t.Equals(static_cast<int32_t>(getRegU32(&ctx, 2)), 1, "the game is told that it went well");
+            };
+            send(&ps2_stubs::scePadSetActAlign, 0u, {0u, 1u, 0xFFu, 0xFFu, 0xFFu, 0xFFu}); // what Bully says when it finds a controller
+            send(&ps2_stubs::scePadSetActDirect, 0u, {1u, 180u, 0u, 0u, 0u, 0u});
+            t.Equals(ps2_host::g_motors.load(), 0x100u | 180u, "the small one on and the big one at 180");
+            send(&ps2_stubs::scePadSetActDirect, 1u, {0u, 0u, 0u, 0u, 0u, 0u});
+            t.Equals(ps2_host::g_motors.load(), 0x100u | 180u, "the second controller is not this one");
+            send(&ps2_stubs::scePadSetActDirect, 0u, {0u, 0u, 0u, 0u, 0u, 0u});
+            t.Equals(ps2_host::g_motors.load(), 0u, "and they stop when the game says so");
         });
     });
 }

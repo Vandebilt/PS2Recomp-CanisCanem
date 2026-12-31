@@ -1,3 +1,4 @@
+#include "ps2_dma_watch.h"
 #include "ps2_runtime.h"
 #include "runtime/ee_fast_registry.h"
 #include "runtime/ps2_host_options.h"
@@ -12,6 +13,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_renderer.h"
 #include "runtime/ps2_gfx_thread.h"
+#include "runtime/ps2_local_to_host.h"
 #include "runtime/ps2_frame_rate.h"
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
@@ -43,6 +45,7 @@
 #include <cstdlib>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <sstream>
 
 namespace ps2_stubs
@@ -408,6 +411,17 @@ namespace
 
 void ps2_host::pictureDone(PS2Runtime &runtime)
 {
+    // Only the game that this function is for gets here.
+    static BullyDistances s_distances;
+    static AutoDistance s_automatic;
+    static uint64_t s_drawn = 0u;
+    const int percent = drawDistance.load(std::memory_order_relaxed);
+    const uint64_t drawn = ps2gfx::worked();
+    const double played = static_cast<double>(hostNanoseconds() - pictureSeen.load(std::memory_order_relaxed)), drew = static_cast<double>(drawn - std::exchange(s_drawn, drawn));
+    const double lasts = 1000.0 * vblanksPerPicture.load(std::memory_order_relaxed) / std::max(refreshRate.load(std::memory_order_relaxed), 1u);
+    const float farther = static_cast<float>(s_automatic.step(std::max(played, drew) / 1.0e6, lasts));
+    s_distances.apply(runtime.memory().getRDRAM(), percent == 0 ? farther : static_cast<float>(percent) / 100.0f,
+                      percent == 0 ? kPeopleFarthest : std::min(static_cast<float>(percent) / 100.0f, kPeopleFarthest));
     const GSRegisters &gs = runtime.memory().gs();
     sceneCameras().drawn(readBullyCamera(runtime.memory().getRDRAM()),
                          static_cast<uint32_t>(gs.dispfb1 & 0x1FFu) | (static_cast<uint32_t>(gs.dispfb2 & 0x1FFu) << 16u));
@@ -476,6 +490,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                              static_cast<double>(pushed - s_lastPushed) / elapsed,
                              static_cast<unsigned long long>(underruns - s_lastUnderruns),
                              static_cast<unsigned long long>(audioDrops - s_lastAudioDrops));
+                const Spu2AudioQueue queue = spu2AudioQueue();
+                std::fprintf(stderr, "[audio] ms of sound in line: %.1f at its emptiest, %.1f on average, %.1f in reserve; played at %.4f; last dry %.1f ms after some came and %.1f after some was taken\n", queue.least, queue.average,
+                             queue.reserve, queue.speed, queue.dryAfterPush, queue.dryAfterPop);
                 s_lastReport = now;
                 s_lastTick = currentTick;
                 s_hostFrames = 0u;
@@ -504,7 +521,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
     if (ps2gs::GpuRenderer *gpu = ps2gs::AttachedGpuRenderer(rt->gs()); gpu != nullptr)
     {
-        const Texture2D *picture = g_sharedPictures.update(*gpu);
+        const Texture2D *picture = g_sharedPictures.update(*gpu, ps2_host::HostScreen::instance().refreshesForEach());
         g_sharedPicture = picture != nullptr ? *picture : Texture2D{};
         if (picture != nullptr)
         {
@@ -692,6 +709,7 @@ PS2Runtime::~PS2Runtime()
         requestStop();
         ps2gfx::stop();
         ps2gfx::setDeferPredicate(nullptr);
+        ps2gs::setLocalToHost(m_memory, {});
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -836,6 +854,8 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
+    ps2gs::setLocalToHost(m_memory, [this](uint8_t *destination, uint32_t bytes)
+                          { return m_gs.consumeLocalToHostBytes(destination, bytes); });
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
                                      // On the graphics thread there is no EE context to read or update: kicks are
@@ -919,10 +939,9 @@ bool PS2Runtime::initialize(const char *title)
 #else
         // ALWAYS_RUN: raylib otherwise parks PollInputEvents in glfwWaitEvents while the window is minimized, which
         // freezes this host loop (logging, presentation and the orderly shutdown) until the window is restored.
-        // PS2X_HIDDEN_WINDOW=1 (scripted runs): the window is created but never shown, so nothing pops up or takes the
-        // focus while someone uses the PC. Everything else, presentation included, runs as usual.
-        const unsigned int hiddenFlag = std::getenv("PS2X_HIDDEN_WINDOW") != nullptr ? FLAG_WINDOW_HIDDEN : 0u;
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_ALWAYS_RUN | hiddenFlag);
+        // HIDDEN: HostScreen shows the window once it is in its place. With PS2X_HIDDEN_WINDOW=1 (scripted runs) it never does, so
+        // nothing pops up or takes the focus while someone uses the PC. Everything else, presentation included, runs as usual.
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_ALWAYS_RUN | FLAG_WINDOW_HIDDEN);
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         SetExitKey(KEY_NULL); // Escape is the pause button
         InitAudioDevice();
@@ -2500,6 +2519,9 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
     noteCheckedAccess(vaddr);
+    // The DMA from the scratchpad, thousands of times for each picture (see PS2Memory::writeIORegister), when nobody waits for its end.
+    if ((vaddr & 0xFFFFFF0Fu) == 0x1000D000u && (ps2_dma::handledCauses.load(std::memory_order_relaxed) & 1u << 8u) == 0u && m_memory.writeIORegister(vaddr, value))
+        return;
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
     {
@@ -2853,6 +2875,11 @@ void PS2Runtime::run()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
         ps2_host::goFirst();
+        // The console drops the digits of a result that do not fit, where a PC goes to the nearest number. It matters where a game asks on
+        // which side of a line a point is: in The Warriors people slowed down or stopped in the middle of a street, because the way did not
+        // seem to fit in what can be walked, and a bus that has to be outrun ran over them. PS2X_EE_ROUND=nearest is the way of a PC.
+        if (const char *const round = std::getenv("PS2X_EE_ROUND"); round == nullptr || *round != 'n')
+            _mm_setcsr(_mm_getcsr() | _MM_ROUND_TOWARD_ZERO);
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -2932,14 +2959,15 @@ void PS2Runtime::run()
         const Texture2D &shown = g_sharedPicture.id != 0u ? g_sharedPicture : frameTex;
         const auto drawAll = [&](float width, float height) { screen.draw(shown, g_sharedPicture.id != 0u ? g_sharedPictures.number() : m_eeScheduler->currentVSyncTick(),
                         g_sharedPicture.id != 0u ? g_sharedPictures.flips() : ps2perf::frameRate().pictures(), srcRect, displayAspect, width, height, paused); };
-        drawAll(static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
+        drawAll(static_cast<float>(screen.width()), static_cast<float>(screen.height()));
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         const double turnDrawn = GetTime();
         EndDrawing();
-        screen.turned(turnTaken - turnBegins, turnDrawn - turnTaken, GetTime() - turnDrawn);
+        const double age = g_sharedPictures.endTurn();
+        screen.turned(turnTaken - turnBegins, turnDrawn - turnTaken, GetTime() - turnDrawn, age);
 
         screen.takeShots(drawAll);
 
@@ -2950,7 +2978,7 @@ void PS2Runtime::run()
             const char *text = std::getenv("PS2X_EXIT_AFTER");
             return text != nullptr ? std::atof(text) : 0.0;
         }();
-        if (WindowShouldClose() || (s_exitAfter > 0.0 && GetTime() >= s_exitAfter))
+        if (WindowShouldClose() || screen.closes() || (s_exitAfter > 0.0 && GetTime() >= s_exitAfter))
         {
             RUNTIME_LOG("[run] window close requested, breaking out of loop");
             requestStop();

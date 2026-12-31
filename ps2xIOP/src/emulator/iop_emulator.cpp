@@ -761,7 +761,7 @@ namespace ps2x::iop::detail
 
         void advanceSpu2()
         {
-            constexpr size_t kFlushFrames = 512u;
+            constexpr size_t kFlushFrames = 128u; // what is held here is heard later
             while (totalCycles - spu2Cycle >= IopSpu2::kCyclesPerSample)
             {
                 const uint64_t due = (totalCycles - spu2Cycle) / IopSpu2::kCyclesPerSample;
@@ -1063,13 +1063,13 @@ namespace ps2x::iop::detail
 
     bool IopEmulator::isMemoryRange(uint32_t address, size_t size) const
     {
-        const bool physicalSegment = address < IopMemory::RamSize;
-        const bool cachedSegment = address >= 0x80000000u && address < 0x80200000u;
-        const bool uncachedSegment = address >= 0xA0000000u && address < 0xA0200000u;
+        const bool physicalSegment = address < IopMemory::MappedSize;
+        const bool cachedSegment = address >= 0x80000000u && address < 0x80000000u + IopMemory::MappedSize;
+        const bool uncachedSegment = address >= 0xA0000000u && address < 0xA0000000u + IopMemory::MappedSize;
         if (!physicalSegment && !cachedSegment && !uncachedSegment)
             return false;
         const uint32_t physical = IopMemory::physicalAddress(address);
-        return physical <= IopMemory::RamSize && size <= IopMemory::RamSize - physical;
+        return physical <= IopMemory::MappedSize && size <= IopMemory::MappedSize - physical;
     }
 
     uint64_t IopEmulator::cycles() const noexcept

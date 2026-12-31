@@ -25,7 +25,7 @@ namespace ps2x::iop::detail
     }
 
     IopMemory::IopMemory()
-        : m_ram(RamSize), m_owned(RamSize), m_scratch(ScratchSize), m_spu2(m_ram)
+        : m_ram(MappedSize), m_owned(MappedSize), m_scratch(ScratchSize), m_spu2(m_ram)
     {
         reset();
     }
@@ -53,7 +53,7 @@ namespace ps2x::iop::detail
     uint8_t IopMemory::read8Slow(uint32_t address) const
     {
         const uint32_t phys = physicalAddress(address);
-        if (phys < RamSize)
+        if (phys < MappedSize)
             return m_ram[phys];
         if (phys >= ScratchBase && phys < ScratchBase + ScratchSize)
             return m_scratch[phys - ScratchBase];
@@ -68,7 +68,7 @@ namespace ps2x::iop::detail
     uint16_t IopMemory::read16Slow(uint32_t address) const
     {
         const uint32_t phys = physicalAddress(address);
-        if (phys + 1u < RamSize)
+        if (phys + 1u < MappedSize)
         {
             uint16_t value;
             std::memcpy(&value, m_ram.data() + phys, sizeof(value));
@@ -82,7 +82,7 @@ namespace ps2x::iop::detail
     uint32_t IopMemory::read32Slow(uint32_t address) const
     {
         const uint32_t phys = physicalAddress(address);
-        if ((phys & 3u) == 0u && phys + 3u < RamSize)
+        if ((phys & 3u) == 0u && phys + 3u < MappedSize)
         {
             uint32_t value;
             std::memcpy(&value, m_ram.data() + phys, sizeof(value));
@@ -108,7 +108,7 @@ namespace ps2x::iop::detail
     void IopMemory::write8Slow(uint32_t address, uint8_t value)
     {
         const uint32_t phys = physicalAddress(address);
-        if (phys < RamSize)
+        if (phys < MappedSize)
         {
             m_ram[phys] = value;
             markOwned(phys, sizeof(value));
@@ -141,7 +141,7 @@ namespace ps2x::iop::detail
     void IopMemory::write16Slow(uint32_t address, uint16_t value)
     {
         const uint32_t phys = physicalAddress(address);
-        if (phys + 1u < RamSize)
+        if (phys + 1u < MappedSize)
         {
             std::memcpy(m_ram.data() + phys, &value, sizeof(value));
             markOwned(phys, sizeof(value));
@@ -159,7 +159,7 @@ namespace ps2x::iop::detail
     void IopMemory::write32Slow(uint32_t address, uint32_t value)
     {
         const uint32_t phys = physicalAddress(address);
-        if ((phys & 3u) == 0u && phys + 3u < RamSize)
+        if ((phys & 3u) == 0u && phys + 3u < MappedSize)
         {
             std::memcpy(m_ram.data() + phys, &value, sizeof(value));
             markOwned(phys, sizeof(value));
@@ -190,7 +190,7 @@ namespace ps2x::iop::detail
     bool IopMemory::readRam(uint32_t address, void *destination, size_t size) const
     {
         const uint32_t phys = physicalAddress(address);
-        if ((!destination && size != 0u) || phys > RamSize || size > RamSize - phys)
+        if ((!destination && size != 0u) || phys > MappedSize || size > MappedSize - phys)
             return false;
         if (size != 0u)
             std::memcpy(destination, m_ram.data() + phys, size);
@@ -200,7 +200,7 @@ namespace ps2x::iop::detail
     bool IopMemory::writeRam(uint32_t address, const void *source, size_t size)
     {
         const uint32_t phys = physicalAddress(address);
-        if ((!source && size != 0u) || phys > RamSize || size > RamSize - phys)
+        if ((!source && size != 0u) || phys > MappedSize || size > MappedSize - phys)
             return false;
         if (size != 0u)
         {
@@ -213,7 +213,7 @@ namespace ps2x::iop::detail
     bool IopMemory::zeroRam(uint32_t address, size_t size)
     {
         const uint32_t phys = physicalAddress(address);
-        if (phys > RamSize || size > RamSize - phys)
+        if (phys > MappedSize || size > MappedSize - phys)
             return false;
         if (size != 0u)
         {
@@ -226,7 +226,7 @@ namespace ps2x::iop::detail
     bool IopMemory::ownsRamRange(uint32_t address, size_t size) const
     {
         const uint32_t phys = physicalAddress(address);
-        if (phys > RamSize || size > RamSize - phys)
+        if (phys > MappedSize || size > MappedSize - phys)
             return false;
         return std::all_of(m_owned.begin() + phys, m_owned.begin() + phys + size,
                            [](uint8_t value)
@@ -235,7 +235,7 @@ namespace ps2x::iop::detail
 
     void IopMemory::markOwned(uint32_t address, size_t size)
     {
-        if (address > RamSize || size > RamSize - address)
+        if (address > MappedSize || size > MappedSize - address)
             return;
         std::fill(m_owned.begin() + address, m_owned.begin() + address + size, uint8_t{1});
     }
@@ -416,7 +416,8 @@ namespace ps2x::iop::detail
         if (fixed)
         {
             address = *fixed;
-            if (address < HeapBase || address > HeapLimit || size > HeapLimit - address)
+            const bool extra = address >= ExtraBase && address < MappedSize && size <= MappedSize - address;
+            if (!extra && (address < HeapBase || address > HeapLimit || size > HeapLimit - address))
                 return 0u;
             for (const auto &block : m_allocations)
                 if (address < block.address + block.size && block.address < address + size)
@@ -463,6 +464,8 @@ namespace ps2x::iop::detail
         uint32_t cursor = HeapBase;
         for (const auto &block : m_allocations)
         {
+            if (block.address >= ExtraBase)
+                break;
             if (block.address > cursor)
                 largest = std::max(largest, block.address - cursor);
             cursor = std::max(cursor, block.address + block.size);

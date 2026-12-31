@@ -17,21 +17,32 @@ namespace ps2_host
     {
         int language = 0;        // see languageOf in ps2_host_texts.h
         int samples = 0;         // per pixel of the console, which gives the size of the picture; 0: see AutoSamples
-        int fullscreen = 1;
+        int native = 1;          // draws at the size of the window with the graphics card's own circuits (see NativeGs), or point by point as the GS does
+        int fullscreen = 1;      // see Display
         int windowHeight = 1080; // of the window (16:9) when it is not the whole screen
         int antialias = 1;       // see Antialias
         int cleanMenus = 1;      // rebuild the outlines of what the game draws at the console's resolution
         int farBlur = 0;
         int motionBlur = 0;      // from 0, none, to 3, the longest trails
         int pictures = 60;       // per second, at most
+        int drawDistance = 0;    // percent of the console's, or 0: what the computer has time for. See ps2_draw_distance.h
         int brightness = 100;    // percent, as the rest
         int volume = 100;
         int mouseSpeed = 100;
         int mouseInvertY = 0;
         int showRates = 1;
+        int buttonPictures = 0;  // which buttons the game shows: 0 those of what is being played with, 1 the keys, 2 the console's
         int samplesKept = 0; // those that the graphics card kept up with the last time (see AutoSamples); 0: not known. Not in the menu
 
         friend bool operator==(const Settings &, const Settings &) = default;
+    };
+
+    // How the game takes the screen.
+    enum Display : int
+    {
+        kInWindow,
+        kBorderless, // a window as big as the screen, which stays as the user has it: nothing blinks
+        kInStep      // the monitor goes to the rate of the pictures, for which it blinks when the game opens and closes
     };
 
     enum Antialias : int
@@ -69,16 +80,22 @@ namespace ps2_host
     };
 
     inline constexpr std::array<SettingChoice, 8> kNoOrYes = {{{0, "No"}, {1, "Yes"}}};
-    inline constexpr std::array<SettingRow, 14> kSettingRows = {{
-        {&Settings::language, "language", "Language", "That of this menu, the keys and the help. The game keeps its own.",
+    inline constexpr std::array<SettingRow, 17> kSettingRows = {{
+        {&Settings::language, "language", "Language", "That of the menu, at once; of the game, if it is translated, the next time it opens.",
          {{{0, "As in Windows"}, {1, "English"}, {2, "Español"}, {3, "Français"}, {4, "Deutsch"}, {5, "Italiano"}, {6, "Português"}}}},
+        {&Settings::native, "native", "Graphics", "How the pictures are drawn.",
+         {{{1, "Native", "The graphics card draws at the size of the window: the sharpest, and by far the fastest."},
+           {0, "As the console", "Works out every point as the PS2 did: exact and much slower. For when something looks wrong."}}}},
         {&Settings::samples, "samples", "Internal resolution", "The sharpness, at most: it goes down by itself while the graphics card cannot keep up.",
          {{{0, "Automatic", "2560 x 1792, or 1280 x 896 while the graphics card cannot keep up."},
            {1, "640 x 448 (PS2)", "The resolution of the console."},
            {4, "1280 x 896"},
            {8, "2560 x 1792"},
            {16, "2560 x 1792 maximum", "Twice the work for the graphics card: few can keep up with it."}}}},
-        {&Settings::fullscreen, "fullscreen", "Display", "The whole screen, or a window (F11).", {{{0, "Window"}, {1, "Full screen"}}}},
+        {&Settings::fullscreen, "fullscreen", "Display", "The whole screen, or a window (F11).",
+         {{{kInWindow, "Window"},
+           {kBorderless, "Borderless window", "Fills the screen without changing it: nothing blinks (F11: window)."},
+           {kInStep, "Full screen", "The monitor goes to the rate of the pictures, so that all last the same; it blinks on opening and closing."}}}},
         {&Settings::windowHeight, "window_height", "Window size", "Only when the game is in a window.",
          {{{720, "1280 x 720"}, {900, "1600 x 900"}, {1080, "1920 x 1080"}, {1440, "2560 x 1440"}}}},
         {&Settings::antialias, "antialias", "Antialiasing", "Smooths the steps of leaves, fences and roofs (F5: next).",
@@ -87,17 +104,35 @@ namespace ps2_host
            {kFxaaQuality, "Quality FXAA", "Follows each edge to its end: long lines come out cleaner (F5: next)."},
            {kMorphological, "Morphological (as SMAA)", "Redraws the shape of the edges and leaves the textures alone (F5: next)."},
            {kSupersampling, "Supersampling (SSAA)", "Averages more points: the steadiest and softest, and the most work (F5: next)."}}}},
-        {&Settings::cleanMenus, "clean_menus", "Sharp texts and menus", "Redraws the outlines of the letters, which the game draws at 640 x 448.", kNoOrYes},
+        {&Settings::cleanMenus, "clean_menus", "Sharp texts and menus", "Redraws the outlines of letters, radar and icons, which the game has very small.", kNoOrYes},
         {&Settings::farBlur, "far_blur", "Distance blur", "The game's own, which at this resolution is seen double (F6).", kNoOrYes},
         {&Settings::motionBlur, "motion_blur", "Motion blur", "What moves leaves a trail, as in films (F7).", {{{0, "No"}, {1, "Soft"}, {2, "Medium"}, {3, "Strong"}}}},
         {&Settings::pictures, "pictures", "Pictures per second", "The more, the smoother; 30 is as on the console (F3).",
-         {{{30, "30"}, {60, "60"}}}},
+         {{{30, "30"}, {60, "60"}, {90, "90", "For a computer with nothing else to do: close browsers and videos."},
+           {120, "120"}, {144, "144", "It drops a little where there are many people."}}}},
+        {&Settings::drawDistance, "draw_distance", "Things in the distance", "How far away things and people appear.",
+         {{{0, "Auto", "People half as far again; things, as far as this PC can without losing pictures."},
+           {100, "As the console", "People appear at 25 metres and go at 55."}, {150, "Farther", "Half as far again: people appear at 38 metres and go at 83."},
+           {200, "Far away", "Things twice as far, people as in the one before. The pictures per second may drop."}}}},
         {&Settings::brightness, "brightness", "Brightness", "Makes the picture lighter or darker.", {}, 50, 150, 5},
         {&Settings::volume, "volume", "Volume", "F9 turns the sound off and on again.", {}, 0, 100, 10},
         {&Settings::mouseSpeed, "mouse_speed", "Mouse speed", "How far the mouse turns the camera (keys + and -).", {}, 20, 400, 10},
         {&Settings::mouseInvertY, "mouse_invert_y", "Invert the mouse up and down", "Moving the mouse up lowers the view.", kNoOrYes},
+        {&Settings::buttonPictures, "button_pictures", "Buttons on the screen", "How the game shows which one to press.",
+         {{{0, "Those in use", "Your keys, or the console's buttons while you play with a pad."}, {1, "Keys"}, {2, "As the console"}}}},
         {&Settings::showRates, "show_rates", "Frame counter", "The real pictures per second, at the top left (F2).", kNoOrYes},
     }};
+
+    // The pictures per second that the monitor has to go with, or 0 when it stays as the user has it.
+    inline int picturesForMonitor(const Settings &settings) { return settings.fullscreen == kInStep ? settings.pictures : 0; }
+
+    // The rows of a window that takes the whole screen. The driver of the graphics card makes a full screen of its own of a window that is
+    // exactly as big as the monitor, and then the screen blinks each time that another program comes to the front. One more row, below
+    // what is seen, and it stays a window.
+    inline int rowsOfWindow(int display, int ofScreen) { return display == kBorderless ? ofScreen + 1 : ofScreen; }
+
+    // `whole`: the last of the kinds that take the whole screen.
+    inline int displayAfterF11(int now, int whole) { return now == kInWindow ? whole : static_cast<int>(kInWindow); }
 
     inline bool settingAllows(const SettingRow &row, int value)
     {
@@ -110,6 +145,8 @@ namespace ps2_host
     // Whether the row does something with the rest as it is.
     inline bool settingApplies(const SettingRow &row, const Settings &settings)
     {
+        if (row.field == &Settings::samples || row.field == &Settings::farBlur)
+            return settings.native == 0;
         return row.field != &Settings::windowHeight || settings.fullscreen == 0;
     }
 
@@ -219,6 +256,12 @@ namespace ps2_host
         return settings.samples == 1 ? 4 : 16;
     }
 
+    // For each point when the drawing is native, which is what smooths the edges of things; the filters are for those of the leaves.
+    inline int nativeSamplesFor(const Settings &settings)
+    {
+        return settings.antialias == kNoAntialias ? 1 : settings.antialias == kSupersampling ? 8 : 4;
+    }
+
     // How many pixels of a picture with `scale` times the console's each way go into one of those that the settings show.
     inline float averagedPixels(const Settings &settings, float scale)
     {
@@ -290,12 +333,16 @@ namespace ps2_host
         static constexpr int kKeys = static_cast<int>(kSettingRows.size()); // the rows below the settings: the page of the keys...
         static constexpr int kRecommended = kKeys + 1;
         static constexpr int kReturn = kRecommended + 1;
-        static constexpr int kRows = kReturn + 1;
+        static constexpr int kClose = kReturn + 1; // the game
+        static constexpr int kRows = kClose + 1;
 
         bool isOpen() const { return m_open; }
         int selected() const { return m_selected; }
         // Whether the page of the keys was asked for, once.
         bool takeKeys() { return std::exchange(m_keys, false); }
+        // Whether the game has to close. Whoever chose it has said it already: nobody asks again.
+        bool closes() const { return m_close; }
+        void close() { m_close = true; }
 
         // True when it has changed `settings`.
         bool step(const MenuInput &input, Settings &settings)
@@ -340,9 +387,15 @@ namespace ps2_host
                 m_open = false;
                 return false;
             }
+            if (m_selected == kClose)
+            {
+                close();
+                return false;
+            }
             const Settings before = settings;
             settings = Settings{};
-            settings.language = before.language; // nobody recommends one
+            for (int Settings::*own : {&Settings::language, &Settings::pictures, &Settings::volume, &Settings::mouseSpeed, &Settings::mouseInvertY})
+                settings.*own = before.*own; // a matter of taste, or of the monitor and the speakers: nobody recommends one
             return !(settings == before);
         }
 
@@ -352,7 +405,7 @@ namespace ps2_host
             return row >= kKeys || settingApplies(kSettingRows[static_cast<size_t>(row)], settings);
         }
 
-        bool m_open = false, m_keys = false;
+        bool m_open = false, m_keys = false, m_close = false;
         int m_selected = 0;
     };
 }

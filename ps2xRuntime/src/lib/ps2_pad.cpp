@@ -1,4 +1,5 @@
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_aim.h"
 #include "runtime/ps2_key_bindings.h"
 #include "runtime/ps2_keyboard_mouse.h"
 #include "ps2_host_backend.h"
@@ -8,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <utility>
+#include "ps2_controller_shake.h"
 
 namespace
 {
@@ -44,6 +47,33 @@ namespace
     std::chrono::steady_clock::time_point g_lastPad{};
     ps2_host::KeyboardMousePad g_lastState;
     int g_wheelReads = 0;
+    // When the game last turned the view with the mouse by itself, to the sides and up and down; and for how long that keeps the mouse from the stick.
+    std::chrono::steady_clock::time_point g_aimed[2]{};
+    constexpr std::chrono::milliseconds kAimsFor(100);
+
+    // With the mutex held.
+    void addMotion(float x, float y)
+    {
+        constexpr double kRadiansPerCount = 0.0022;
+        const double speed = kRadiansPerCount * static_cast<double>(ps2_host::mouseSpeed.load(std::memory_order_relaxed));
+        g_mouseYaw.add(static_cast<double>(x) * speed);
+        g_mousePitch.add(static_cast<double>(y) * (ps2_host::mouseInvertY.load(std::memory_order_relaxed) ? -speed : speed));
+    }
+}
+
+void ps2_host::moveMouse(float x, float y)
+{
+    std::lock_guard<std::mutex> lock(g_keyboardMouseMutex);
+    addMotion(x, y);
+}
+
+double ps2_host::aimMouse(bool pitch)
+{
+    std::lock_guard<std::mutex> lock(g_keyboardMouseMutex);
+    const auto now = std::chrono::steady_clock::now();
+    const bool asks = now - std::exchange(g_aimed[pitch ? 1 : 0], now) < kAimsFor;
+    const double moved = (pitch ? g_mousePitch : g_mouseYaw).rest();
+    return asks ? moved : 0.0;
 }
 
 void ps2_host::pollKeyboardMouse(const KeyBindings &bindings)
@@ -106,7 +136,6 @@ void ps2_host::pollKeyboardMouse(const KeyBindings &bindings)
 
     const Vector2 motion = GetMouseDelta();
     const float wheel = GetMouseWheelMove();
-    constexpr double kRadiansPerCount = 0.0022;
     std::lock_guard<std::mutex> lock(g_keyboardMouseMutex);
     if (s_release)
     {
@@ -115,14 +144,14 @@ void ps2_host::pollKeyboardMouse(const KeyBindings &bindings)
         g_wheelSteps = 0;
         return;
     }
+    if (buttons != 0u || (s_captured && wheel != 0.0f))
+        playsWithPad.store(false, std::memory_order_relaxed);
     g_keyButtons = buttons;
     g_keyStick = movementStick(held(PadAction::Leftward), held(PadAction::Rightward), held(PadAction::Forward), held(PadAction::Backward), held(PadAction::Slowly));
     std::copy(std::begin(wheelButtons), std::end(wheelButtons), std::begin(g_wheelButtons));
     if (s_captured && !changed) // the pointer jumps when it is caught
     {
-        const double speed = kRadiansPerCount * static_cast<double>(mouseSpeed.load(std::memory_order_relaxed));
-        g_mouseYaw.add(static_cast<double>(motion.x) * speed);
-        g_mousePitch.add(static_cast<double>(motion.y) * (mouseInvertY.load(std::memory_order_relaxed) ? -speed : speed));
+        addMotion(motion.x, motion.y);
         g_wheelSteps = std::clamp(g_wheelSteps + (wheel > 0.0f ? 1 : wheel < 0.0f ? -1 : 0), -3, 3);
     }
 }
@@ -138,7 +167,10 @@ ps2_host::KeyboardMousePad ps2_host::keyboardMousePad()
         return g_lastState; // the game asks again within the same frame
     g_lastPad = now;
     const double frame = std::min(seconds, 0.05);
-    g_lastState.right = {g_mouseYaw.take(frame), g_mousePitch.take(frame)};
+    if (now - std::max(g_aimed[0], g_aimed[1]) < kAimsFor)
+        g_lastState.right = {}; // the game turns the view with the mouse by itself
+    else
+        g_lastState.right = {g_mouseYaw.take(frame), g_mousePitch.take(frame)};
     // A step of the wheel is a short press followed by a release, so that the game counts every one.
     if (g_wheelReads == 0 && g_wheelSteps != 0)
     {
@@ -178,7 +210,9 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
         return false;
     };
     s_padRelease = ps2_host::menuOpen.load(std::memory_order_relaxed) || (s_padRelease && anyButton());
-    const bool useGamepad = IsGamepadAvailable(kGamepad) && !s_padRelease;
+    // A hidden window is a test, and the pad is of whoever plays meanwhile.
+    const bool useGamepad = IsGamepadAvailable(kGamepad) && !s_padRelease && !IsWindowHidden();
+    shakeController(useGamepad);
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
@@ -221,6 +255,8 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
         float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
         float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
         float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+        if (btns != 0xFFFFu || std::max({std::abs(lx), std::abs(ly), std::abs(rx), std::abs(ry)}) > 0.5f)
+            ps2_host::playsWithPad.store(true, std::memory_order_relaxed);
         data[6] = static_cast<uint8_t>(128 + lx * 127);
         data[7] = static_cast<uint8_t>(128 + ly * 127);
         data[4] = static_cast<uint8_t>(128 + rx * 127);

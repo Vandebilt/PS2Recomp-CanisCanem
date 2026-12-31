@@ -170,21 +170,23 @@ EE_INLINE void eePut(uint8_t *p, T v)
 #define EE_SQV_FIXED(a, v) eePut<__m128>(rdram + (a), v)
 #define EE_SQ_FIXED(a, lower, upper) (eePut<uint64_t>(rdram + (a), lower), eePut<uint64_t>(rdram + (a) + 8, upper))
 
-// ---- FPU. ps2_fnormal accepts most results; the *_slow functions give the same value for the rest.
+// ---- FPU. ps2_fnormal accepts most results, and ps2_fzero the zeros, which are common; the *_slow functions give the same value for the rest.
 EE_INLINE float eeFadd(float a, float b)
 {
+    ps2_falign(a, b);
     const float r = a + b;
-    return ps2_fnormal(r) ? r : ps2_fadd_slow(a, b);
+    return ps2_fnormal(r) || ps2_fzero(a, b, r) ? r : ps2_fadd_slow(a, b);
 }
 EE_INLINE float eeFsub(float a, float b)
 {
+    ps2_falign(a, b);
     const float r = a - b;
-    return ps2_fnormal(r) ? r : ps2_fsub_slow(a, b);
+    return ps2_fnormal(r) || ps2_fzero(a, b, r) ? r : ps2_fsub_slow(a, b);
 }
 EE_INLINE float eeFmul(float a, float b)
 {
     const float r = a * b;
-    return ps2_fnormal(r) ? r : ps2_fmul_slow(a, b);
+    return ps2_fnormal(r) || ps2_fzero(a, b, r) ? r : ps2_fmul_slow(a, b);
 }
 // The order of the PS2 values: exponent 0 is zero, exponent 255 a large number. As integers, without branches.
 EE_INLINE int32_t eeFkey(float f)

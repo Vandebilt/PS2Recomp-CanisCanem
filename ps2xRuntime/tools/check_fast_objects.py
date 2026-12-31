@@ -174,8 +174,9 @@ def check(code):
                     registers[first[1]] = NUMBER
                 else:
                     registers[first[1]] = POINTER if POINTER in bases else NUMBER if bases and all(base == NUMBER for base in bases) else UNKNOWN
-            elif operation == "xor" and len(operands) == 2 and operands[0] == operands[1]:
-                registers[first[1]] = NUMBER
+            elif first[0] == "r" and len(operands) == 2 and (operation in ("xor", "sub", "sbb") and operands[0] == operands[1]
+                                                             or operation == "or" and text.endswith(("0FFFFFFFFh", "0FFFFFFFFFFFFFFFFh"))):
+                registers[first[1]] = NUMBER  # it does not matter what there was: 0 or -1, the shortest way
             elif operation == "call":
                 for register in LOST_IN_CALLS:
                     registers[register] = UNKNOWN

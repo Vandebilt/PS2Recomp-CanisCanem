@@ -62,8 +62,9 @@ struct VU1FmacOps::Program
     {
         uint64_t writes[3][3]; // lanes and VI registers written one, two and three cycles ago
         int32_t divide;        // cycles until the divide in flight becomes visible (0: none)
+        int32_t power;         // same for the EFU operation in flight, whose result is P
         uint8_t flags;         // bit n: an FMAC issued n + 1 cycles ago
-        uint8_t clips;         // same for CLIP
+        uint8_t clips;         // same for CLIP and FCSET; bit n + 3: it was an FCSET
         uint8_t slow;          // same for the writes that take four cycles
         uint8_t branchVi;      // VI register the next pair reads, if it is a branch, as it was before the last pair
         bool end;              // the program ended
@@ -78,7 +79,7 @@ struct VU1FmacOps::Program
         uint32_t cyc, di, dp, st;
         uint32_t events[4]; // MAC flags of the visible FMAC and of those issued one, two and three cycles ago
         uint32_t lastOp;    // (DEST << 4) | (Op + 1); 0: none was recorded
-        float qp;
+        float qp, pp;
         int32_t branchViValue;
         uint32_t pc, target;
     };
@@ -111,37 +112,23 @@ struct VU1FmacOps::Program
         return ((mac & 0xFu) != 0u ? 1u : 0u) | ((mac & 0xF0u) != 0u ? 2u : 0u) | ((mac & 0xF00u) != 0u ? 4u : 0u) | ((mac & 0xF000u) != 0u ? 8u : 0u);
     }
 
-    // Every MAC bit of one operation, as VU1Interpreter::finishFmac computes them.
+    // Every MAC bit of one operation, as VU1Interpreter::finishFmac computes them: from the exact result, that is, with doubles.
     static PS2X_VU1_NOINLINE uint32_t fullEvent(uint32_t op, __m128 a, __m128 b, __m128 acc, uint32_t dest)
     {
-        alignas(16) float x[4], y[4], z[4], term[4];
-        _mm_store_ps(x, a);
-        _mm_store_ps(y, b);
-        _mm_store_ps(z, acc);
-        _mm_store_ps(term, _mm_mul_ps(a, b));
-        uint32_t mac = 0u;
-        for (uint32_t c = 0u; c < 4u; ++c)
+        const bool sums = op == kMadd || op == kMsub;
+        const __m128 right = sums ? _mm_mul_ps(a, b) : b, left = sums ? acc : a;
+        const __m128 x = _mm_shuffle_ps(left, left, _MM_SHUFFLE(0, 1, 2, 3)), y = _mm_shuffle_ps(right, right, _MM_SHUFFLE(0, 1, 2, 3)); // x is the highest bit
+        const auto two = [op](__m128 l, __m128 r) -> uint32_t
         {
-            const uint32_t lane = 8u >> c;
-            if ((dest & lane) == 0u)
-                continue;
-            const double left = x[c], right = y[c];
-            const double exact = op == kAdd    ? left + right
-                                 : op == kSub  ? left - right
-                                 : op == kMul  ? left * right
-                                 : op == kMadd ? static_cast<double>(z[c]) + static_cast<double>(term[c])
-                                               : static_cast<double>(z[c]) - static_cast<double>(term[c]);
-            const double size = std::fabs(exact);
-            uint32_t flags = std::signbit(exact) ? 2u : 0u;
-            if (size == 0.0)
-                flags |= 1u;
-            else if (size > static_cast<double>(FLT_MAX))
-                flags |= 8u;
-            else if (size < static_cast<double>(FLT_MIN))
-                flags |= 5u;
-            mac |= (flags & 1u) * lane | ((flags >> 1) & 1u) * (lane << 4) | ((flags >> 2) & 1u) * (lane << 8) | ((flags >> 3) & 1u) * (lane << 12);
-        }
-        return mac;
+            const __m128d u = _mm_cvtps_pd(l), v = _mm_cvtps_pd(r);
+            const __m128d exact = op == kMul ? _mm_mul_pd(u, v) : op == kAdd || op == kMadd ? _mm_add_pd(u, v) : _mm_sub_pd(u, v);
+            const __m128d size = _mm_andnot_pd(_mm_set1_pd(-0.0), exact);
+            const uint32_t nothing = static_cast<uint32_t>(_mm_movemask_pd(_mm_cmpeq_pd(size, _mm_setzero_pd())));
+            const uint32_t tiny = static_cast<uint32_t>(_mm_movemask_pd(_mm_cmplt_pd(size, _mm_set1_pd(static_cast<double>(FLT_MIN)))));
+            const uint32_t huge = static_cast<uint32_t>(_mm_movemask_pd(_mm_cmpgt_pd(size, _mm_set1_pd(static_cast<double>(FLT_MAX)))));
+            return tiny | static_cast<uint32_t>(_mm_movemask_pd(exact)) << 4 | (tiny & ~nothing) << 8 | huge << 12; // Z, S, U and O
+        };
+        return (two(x, y) | two(_mm_movehl_ps(x, x), _mm_movehl_ps(y, y)) << 2) & dest * 0x1111u;
     }
 
     // CLIP compares magnitudes as integers; a denormal W counts as the largest denormal.
@@ -198,6 +185,13 @@ struct VU1FmacOps::Program
             return divideByZero(num, _mm_xor_ps(num, den), di);
         di = 0u;
         const __m128 r = _mm_div_ss(num, den);
+        return VU1_BC(r, 0);
+    }
+
+    // ERCPR: a zero stays as it is.
+    static PS2X_VU1_FORCEINLINE __m128 reciprocal(__m128 value)
+    {
+        const __m128 r = _mm_comieq_ss(value, _mm_setzero_ps()) ? _mm_and_ps(value, _mm_set1_ps(-0.0f)) : _mm_div_ss(_mm_set_ss(1.0f), value);
         return VU1_BC(r, 0);
     }
 
@@ -373,8 +367,11 @@ struct VU1FmacOps::Program
         const uint32_t current = untouched ? s.status & 0xFu : statusOf(events[0]);
         s.mac = untouched ? s.mac : events[0];
         s.status = (s.status & 0xFC0u) | (l.st << 6) | l.di | current;
-        const uint32_t clipsInFlight = (e.clips & 1u) + ((e.clips >> 1) & 1u) + ((e.clips >> 2) & 1u);
-        s.clip = static_cast<uint32_t>(l.clip >> (6u * clipsInFlight)) & 0xFFFFFFu;
+        // The history of the clip flags has six bits for each CLIP and a whole value for each FCSET.
+        const auto clipBitsOf = [&e](uint32_t age)
+        { return ((e.clips >> (age - 1u)) & 1u) == 0u ? 0u : ((e.clips >> (age + 2u)) & 1u) != 0u ? 24u : 6u; };
+        const uint32_t clipBitsInFlight = clipBitsOf(1u) + clipBitsOf(2u) + clipBitsOf(3u);
+        s.clip = static_cast<uint32_t>(l.clip >> clipBitsInFlight) & 0xFFFFFFu;
         vu.m_workingClip = static_cast<uint32_t>(l.clip) & 0xFFFFFFu;
         s.pc = l.pc;
         vu.m_cycle = now;
@@ -388,7 +385,7 @@ struct VU1FmacOps::Program
             auto &slot = vu.m_writeSlots[(now - age) & 3u];
             slot = {e.writes[age - 1u][0], e.writes[age - 1u][1], e.writes[age - 1u][2]};
         }
-        uint32_t clipsLeft = clipsInFlight;
+        uint32_t clipBitsLeft = clipBitsInFlight;
         for (uint32_t age = 3u; age >= 1u; --age)
         {
             const uint32_t bit = 1u << (age - 1u);
@@ -406,10 +403,10 @@ struct VU1FmacOps::Program
                 event.status = statusOf(events[age]);
                 event.writesMac = event.writesStatus = true;
             }
-            else
+            if ((e.clips & bit) != 0u) // an FCSET goes with an FMAC in the same pair
             {
-                --clipsLeft;
-                event.clip = static_cast<uint32_t>(l.clip >> (6u * clipsLeft)) & 0xFFFFFFu;
+                clipBitsLeft -= clipBitsOf(age);
+                event.clip = static_cast<uint32_t>(l.clip >> clipBitsLeft) & 0xFFFFFFu;
                 event.writesClip = true;
             }
         }
@@ -420,6 +417,15 @@ struct VU1FmacOps::Program
             vu.m_fdiv.readyCycle = now + static_cast<uint32_t>(e.divide);
             vu.m_fdiv.value = l.qp;
             vu.m_fdiv.statusDi = l.dp;
+        }
+        if (e.power != 0)
+        {
+            vu.m_efu[0] = {};
+            vu.m_efu[0].valid = true;
+            vu.m_efu[0].readyCycle = now + static_cast<uint32_t>(e.power);
+            vu.m_efu[0].value = l.pp;
+            vu.m_efuValidMask = 1u;
+            vu.m_efuResourceReady = vu.m_efu[0].readyCycle - 1u;
         }
         vu.recomputeNextEvent();
         if (e.branchVi != 0u)
@@ -443,13 +449,15 @@ struct VU1FmacOps::Program
     }
 
     // Conditions under which a generated function can be entered: nothing in flight, and the sticky status bits an FMAC can
-    // set already set (they are after the first frames of a game), so that no instruction has to keep them.
-    static bool canEnter(const VU1Interpreter &vu)
+    // set already set, so that no instruction has to keep them. When nothing in micro memory reads the status register nobody
+    // can tell, and the bits may be as they are: some of them take minutes to come, or do not come at all.
+    static bool canEnter(const VU1Interpreter &vu, bool statusIsRead)
     {
         const VU1State &s = vu.m_state;
         return !vu.m_stopRequested && !vu.m_fdiv.valid && !vu.m_xgkick.active && vu.m_flagHead == vu.m_flagTail &&
                vu.m_cycle >= vu.m_registerWriteHorizon && !vu.m_viBranchBackupValid && !s.branchPending && !s.ebit && !s.haltAfterDelaySlot &&
-               (vu.m_efuValidMask | vu.m_vfWriteValidMask | vu.m_viWriteValidMask | vu.m_accWriteValidMask) == 0u && (s.status & 0x3C0u) == 0x3C0u;
+               (vu.m_efuValidMask | vu.m_vfWriteValidMask | vu.m_viWriteValidMask | vu.m_accWriteValidMask) == 0u &&
+               (!statusIsRead || (s.status & 0x3C0u) == 0x3C0u);
     }
 
     // Runs the program from the current PC. True when it ended; otherwise the interpreter goes on from the state left behind.

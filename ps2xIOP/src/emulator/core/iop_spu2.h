@@ -19,8 +19,8 @@ namespace ps2x::iop::detail
     void decodeAdpcmBlock(const uint16_t *block, int16_t *out, AdpcmHistory &history);
 
     // SPU2 (0x1F900000-0x1F9007FF): two cores of 24 ADPCM voices, 2 MB sound RAM, AutoDMA PCM input
-    // and DMA channels 4/7. The disc's own libsd drives it, so voices, streams and IRQs behave as the
-    // drivers expect. Reverb is not emulated: the effect return is left out of the mix.
+    // and DMA channels 4/7, and an echo per core. The disc's own libsd drives it, so voices, streams and
+    // IRQs behave as the drivers expect.
     class IopSpu2
     {
     public:
@@ -72,12 +72,23 @@ namespace ps2x::iop::detail
             Release,
         };
 
+        // A volume register and the level it is at: the register is either that level or, with its top bit set, the order to slide from there
+        // to full or to silence, at a pace.
+        struct Volume
+        {
+            uint16_t reg = 0u;
+            int32_t level = 0;
+            uint32_t counter = 0u;
+
+            void set(uint16_t value);
+            void tick(); // each sample, while it slides
+            [[nodiscard]] bool slides() const noexcept { return (reg & 0x8000u) != 0u; }
+        };
+
         struct Voice
         {
-            uint16_t volumeLeftReg = 0u;
-            uint16_t volumeRightReg = 0u;
-            int32_t volumeLeft = 0;
-            int32_t volumeRight = 0;
+            Volume left;
+            Volume right;
             uint16_t pitch = 0u;
             uint16_t adsr1 = 0u;
             uint16_t adsr2 = 0u;
@@ -108,8 +119,21 @@ namespace ps2x::iop::detail
             uint32_t remaining = 0u;
         };
 
+        // The echo ("effects", reverb) of a core: a work area of the sound RAM that moves on one step every two samples, with the last sound
+        // that came in and the last that it made.
+        struct Echo
+        {
+            std::array<std::array<int16_t, 64>, 2> in{};
+            std::array<std::array<int16_t, 32>, 2> out{};
+            uint32_t frame = 0u;
+            uint32_t position = 0u;
+        };
+
         struct Core
         {
+            Volume masterLeft;
+            Volume masterRight;
+            Echo echo;
             std::array<Voice, kVoicesPerCore> voices{};
             std::array<uint16_t, 0x200> regs{};
             uint32_t irqAddress = 0u;
@@ -133,13 +157,15 @@ namespace ps2x::iop::detail
         void loadBlock(uint32_t coreIndex, Voice &voice, uint32_t voiceIndex);
         int32_t nextSample(uint32_t coreIndex, Voice &voice, uint32_t voiceIndex);
         static void tickEnvelope(Voice &voice);
+        void stepEcho(uint32_t coreIndex, int32_t left, int32_t right);
+        [[nodiscard]] static int32_t echoSample(const Echo &echo, uint32_t side);
         void pullAdmaBlock(uint32_t coreIndex);
-        // MVOL uses the voice volume format (15-bit, optional sweep); AVOL/BVOL are plain signed 16-bit.
-        [[nodiscard]] int32_t globalVolume(uint32_t reg) const;
+        // AVOL/BVOL/EVOL are plain signed 16-bit; MVOL has the format of the volumes of the voices.
         [[nodiscard]] int32_t plainVolume(uint32_t reg) const;
 
         std::span<uint8_t> m_iopRam;
         std::vector<uint16_t> m_ram;
+        uint64_t m_framesMade = 0u; // for the sound log
         std::array<Core, 2> m_cores{};
         std::array<uint16_t, 0x50> m_globals{}; // 0x760-0x7FF
         uint16_t m_irqInfo = 0u;

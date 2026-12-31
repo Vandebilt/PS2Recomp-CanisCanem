@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 
 // What the player gets, as opposed to how often the window redraws (always the monitor's rate): how many guest
@@ -26,7 +27,11 @@ namespace ps2perf
                 m_pictures.fetch_add(1u, std::memory_order_relaxed);
             }
             m_vblanks.fetch_add(1u, std::memory_order_relaxed);
+            m_vblankAt = std::chrono::steady_clock::now();
         }
+
+        // How long ago the last vblank was, for the EE thread.
+        double sinceVblank() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - m_vblankAt).count(); }
 
         // How many pictures the game has put up.
         uint64_t pictures() const { return m_pictures.load(std::memory_order_relaxed); }
@@ -50,6 +55,7 @@ namespace ps2perf
         std::atomic<uint64_t> m_vblanks{0u};
         std::atomic<uint64_t> m_pictures{0u};
         uint32_t m_shownBuffers = 0u;   // the EE thread's
+        std::chrono::steady_clock::time_point m_vblankAt{};
         uint64_t m_sampledVblanks = 0u; // the sampling thread's
         uint64_t m_sampledPictures = 0u;
     };

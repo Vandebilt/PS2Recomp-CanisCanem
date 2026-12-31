@@ -250,6 +250,27 @@ void register_ps2_gfx_thread_tests()
             releaser.join();
         });
 
+        tc.Run("a picture put up in a vblank is told of when that is over, without waiting for more graphics", [](TestCase &t)
+        {
+            Deferred deferred;
+            t.IsTrue(deferred.begin(), "PS2Memory should initialize");
+            deferred.gate.release();
+            const auto over = [&deferred](uint64_t tick, uint64_t page)
+            {
+                deferred.mem.gs().dispfb1 = page;
+                deferred.mem.gs().vsyncTick.store(tick);
+                ps2gfx::vblankOver(deferred.mem);
+                while (ps2gfx::busy())
+                    std::this_thread::yield();
+                return ps2gfx::captureRegisters().vsyncTick.load();
+            };
+            t.Equals(over(5u, 70u), uint64_t{5}, "another page: there is a picture");
+            t.Equals(ps2gfx::captureRegisters().dispfb1 & 0x1FFu, uint64_t{70}, "that one");
+            t.Equals(over(6u, 70u), uint64_t{5}, "the same page: the game has nothing new, and may be drawing in it");
+            t.Equals(over(7u, 0u), uint64_t{7}, "and the next one");
+            t.Equals(over(7u, 70u), uint64_t{7}, "only once for each vblank");
+        });
+
         tc.Run("a vetoed kick and a stopped worker process inside the kick", [](TestCase &t)
         {
             Deferred d;

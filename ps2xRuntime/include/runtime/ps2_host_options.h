@@ -37,8 +37,8 @@ namespace ps2_host
         return vblanksPerPicture.load(std::memory_order_relaxed);
     }
 
-    // When the game last measured the time of a picture, in nanoseconds of the host's clock.
-    inline std::atomic<int64_t> pictureSeen{INT64_MIN / 2};
+    // When the game last measured the time of a picture, in nanoseconds of the host's clock; and that of the one before.
+    inline std::atomic<int64_t> pictureSeen{INT64_MIN / 2}, pictureBefore{INT64_MIN / 2};
     inline int64_t hostNanoseconds()
     {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -101,7 +101,7 @@ namespace ps2_host
 
     inline uint32_t carryQuotient(uint32_t value, uint32_t divisor)
     {
-        pictureSeen.store(hostNanoseconds(), std::memory_order_relaxed); // the game's clock asks this once per picture
+        pictureBefore.store(pictureSeen.exchange(hostNanoseconds(), std::memory_order_relaxed), std::memory_order_relaxed); // the game's clock asks this once per picture
         pictureGoing = true;
         static uint64_t s_left = 0u;
         const uint64_t total = static_cast<uint64_t>(value) + s_left % divisor;

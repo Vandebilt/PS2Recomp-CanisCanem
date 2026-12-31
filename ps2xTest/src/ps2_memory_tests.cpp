@@ -7,6 +7,7 @@
 #include "Stubs/DMA.h"
 #include "Stubs/GS.h"
 #include "ps2_vif_unpack.h"
+#include "ps2_dma_watch.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -601,6 +602,41 @@ void register_ps2_memory_tests()
             t.Equals(mem.vif1_regs.col[1], 0xAAAA0002u, "STCOL should set col[1]");
             t.Equals(mem.vif1_regs.col[2], 0xAAAA0003u, "STCOL should set col[2]");
             t.Equals(mem.vif1_regs.col[3], 0xAAAA0004u, "STCOL should set col[3]");
+        });
+
+        tc.Run("VIF UNPACK of two numbers writes them twice", [](TestCase &t)
+        {
+            // As the console does: x y x y. The microprogram of The Warriors that turns its pictures round takes the angle for the sine from z
+            // and the one for the cosine from x, and sends it with V2-32.
+            alignas(16) uint8_t memory[PS2_VU1_DATA_SIZE];
+            const auto lane = [&memory](uint32_t at) { uint32_t v; std::memcpy(&v, memory + at * 4u, 4u); return v; };
+            const uint32_t words[2] = {0x3F800000u, 0xC0490FDBu};
+            const int16_t halves[2] = {-5, 7};
+            const int8_t bytes[4] = {-5, 7, 0, 0};
+            uint32_t row[4] = {100u, 200u, 300u, 400u}, col[4] = {};
+            for (const bool fast : {false, true})
+            {
+                const auto unpack = [&](uint32_t vl, const void *source, uint32_t mode, bool masked, uint32_t mask)
+                {
+                    std::memset(memory, 0xEE, sizeof(memory));
+                    const VifUnpack u{memory, static_cast<const uint8_t *>(source), 1u, 0u, 1u, 1u, 1u, 1u, vl, masked, false, mask, mode, row, col};
+                    if (fast)
+                        t.IsTrue(vifUnpackFast(u), "all of these are for the fast one");
+                    else
+                        vifUnpackGeneric(u);
+                };
+                const auto are = [&](uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return lane(0u) == x && lane(1u) == y && lane(2u) == z && lane(3u) == w; };
+                unpack(0u, words, 0u, false, 0u);
+                t.IsTrue(are(words[0], words[1], words[0], words[1]), "of 32 bits");
+                unpack(1u, halves, 0u, false, 0u);
+                t.IsTrue(are(0xFFFFFFFBu, 7u, 0xFFFFFFFBu, 7u), "of 16");
+                unpack(2u, bytes, 0u, false, 0u);
+                t.IsTrue(are(0xFFFFFFFBu, 7u, 0xFFFFFFFBu, 7u), "of 8");
+                unpack(1u, halves, 1u, false, 0u);
+                t.IsTrue(are(95u, 207u, 295u, 407u), "each with what its row adds");
+                unpack(0u, words, 0u, true, 0xF0u); // z and w protected
+                t.IsTrue(are(words[0], words[1], 0xEEEEEEEEu, 0xEEEEEEEEu), "and who does not want them says so with the mask");
+            }
         });
 
         tc.Run("VIF UNPACK V4-16 sign and zero extension follow immediate bit14", [](TestCase &t)
@@ -2844,6 +2880,53 @@ void register_ps2_memory_tests()
             t.Equals(causes.size(), static_cast<size_t>(1u), "SPR_FROM should queue one DMAC completion");
             if (!causes.empty())
                 t.Equals(causes[0], 8u, "SPR_FROM completion should use DMAC cause 8");
+        });
+
+        tc.Run("the short way of the DMA from the scratchpad leaves the memory and the registers as the DMAC does", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            constexpr uint32_t kChannel = 0x1000D000u, kStat = 0x1000E010u;
+            std::mt19937 random(1224u);
+            for (uint32_t i = 0u; i < PS2_SCRATCHPAD_SIZE; ++i)
+                mem.getScratchpad()[i] = static_cast<uint8_t>(random());
+            std::vector<uint8_t> expected(0x40000u, 0u);
+            const uint32_t handledBefore = ps2_dma::handledCauses.exchange(0u);
+            uint32_t wrong = 0u;
+            for (uint32_t turn = 0u; turn < 600u; ++turn)
+            {
+                // Without the DMA enabled, with a stall source that is not this one, and with this one; blocks that go round the end of the
+                // scratchpad and ones that do not; chains are for others.
+                const uint32_t control = turn < 200u ? 1u | 2u << 4u : turn < 400u ? 1u : turn < 500u ? 1u | 1u << 4u : 0u;
+                const uint32_t from = static_cast<uint32_t>(random()) & 0x3FF0u, to = static_cast<uint32_t>(random()) % 0x3000u * 16u, qwc = turn % 50u == 0u ? 0u : 1u + static_cast<uint32_t>(random()) % 90u;
+                const bool watched = turn % 3u == 0u, masked = turn % 2u == 0u;
+                ps2_dma::handledCauses.store(watched ? 1u << 8u : 0u);
+                mem.writeIORegister(0x1000E000u, control);
+                mem.writeIORegister(0x1000E020u, 0x00ABCDE0u);
+                mem.writeIORegister(kStat, 1u << 8u | (((mem.readIORegister(kStat) >> 24u & 1u) != 0u) != masked ? 1u << 24u : 0u));
+                static_cast<void>(mem.consumeCompletedDmacCauses());
+                mem.writeIORegister(kChannel + 0x10u, to);
+                mem.writeIORegister(kChannel + 0x20u, qwc);
+                mem.writeIORegister(kChannel + 0x80u, from);
+                mem.writeIORegister(kChannel, 0x100u);
+                const uint32_t bytes = qwc * 16u;
+                if (control == 0u)
+                {
+                    wrong += mem.readIORegister(kChannel + 0x20u) != qwc || mem.readIORegister(kChannel + 0x10u) != to || (mem.readIORegister(kStat) & 1u << 8u) != 0u ? 1u : 0u;
+                    continue;
+                }
+                for (uint32_t i = 0u; i < bytes; ++i)
+                    expected[to + i] = mem.getScratchpad()[(from + i) & (PS2_SCRATCHPAD_SIZE - 1u)];
+                const uint32_t stat = mem.readIORegister(kStat);
+                const bool registers = mem.readIORegister(kChannel + 0x10u) == to + bytes && mem.readIORegister(kChannel + 0x20u) == 0u && mem.readIORegister(kChannel + 0x80u) == ((from + bytes) & 0x3FF0u) &&
+                                       (mem.readIORegister(kChannel) & 0x100u) == 0u && (stat & 1u << 8u) != 0u && ((stat >> 31u) != 0u) == masked &&
+                                       mem.readIORegister(0x1000E020u) == ((control >> 4u & 3u) == 2u ? to + bytes : 0x00ABCDE0u);
+                const std::vector<uint32_t> causes = mem.consumeCompletedDmacCauses();
+                wrong += !registers || (watched && (causes.size() != 1u || causes[0] != 8u)) ? 1u : 0u;
+            }
+            ps2_dma::handledCauses.store(handledBefore);
+            t.Equals(wrong, 0u, "transfers with something else in the registers");
+            t.IsTrue(std::memcmp(expected.data(), mem.getRDRAM(), expected.size()) == 0, "every piece in its place, over the ones before");
         });
 
         tc.Run("DMAC SPR_TO copies RDRAM to scratchpad and completes channel 9", [](TestCase &t)

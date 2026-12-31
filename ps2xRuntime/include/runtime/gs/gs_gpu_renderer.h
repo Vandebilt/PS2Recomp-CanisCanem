@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
+#include <vector>
 
 class GS;
 struct GSRegisters;
@@ -24,7 +26,17 @@ namespace ps2gs
         std::array<uint8_t, 16> device{};  // the UUID of the GPU
         uint64_t tick = 0u;                // the vblank that it is of
         uint64_t flips = 0u;               // how many times the game had put another one up: a slow game shows each for several vblanks
+        int64_t drawnAt = 0;               // when all of it had been handed to the GPU, in nanoseconds of the steady clock
     };
+
+    // To be drawn in the place of a texture of the game, at any size: 8 bits for each of red (the lowest), green, blue and alpha, of which 128
+    // lets nothing through.
+    struct TexturePicture
+    {
+        uint32_t width = 0u, height = 0u;
+        std::vector<uint32_t> texels;
+    };
+    using TexturePictures = std::unordered_map<uint64_t, TexturePicture>; // by what the one of the game holds: PS2X_GS_TEXTURES tells
 
     class GpuRenderer
     {
@@ -52,8 +64,9 @@ namespace ps2gs
 
         // With `shared`, present leaves the frame without pixels and takeShared gives the picture instead. Returns whether it is so.
         virtual bool setShared(bool shared) { return !shared; }
-        // The newest picture. The renderer does not touch it again until releaseShared.
-        virtual bool takeShared(SharedPicture &picture) { return static_cast<void>(picture), false; }
+        // The picture for this refresh of the monitor, to be asked for once in each: the next one, when every picture stays for `each`
+        // refreshes, or the newest with 0. The renderer does not touch it again until releaseShared.
+        virtual bool takeShared(SharedPicture &picture, int each) { return static_cast<void>(picture), static_cast<void>(each), false; }
         virtual void releaseShared(uint32_t slot) { static_cast<void>(slot); }
 
         // With `async`, gifTransfer, writeRegister and transferData only copy what they are given and a thread of the
@@ -66,6 +79,17 @@ namespace ps2gs
         virtual double secondsOfGpu() const { return 0.0; }
         // Another number of samples per pixel (1, 2, 4, 8 or 16), from the next picture on.
         virtual void setSamples(uint32_t samples) { static_cast<void>(samples); }
+
+        // Draws with the card's own circuits for triangles instead of doing all that the GS does, from the next picture on: several times
+        // faster, at any size, with so many samples for each point (1, 2, 4 or 8). From any thread. No width goes back to the other way.
+        virtual void setNative(uint32_t width, uint32_t height, uint32_t samples) { static_cast<void>(width), static_cast<void>(height), static_cast<void>(samples); }
+        virtual bool drawsNatively() const { return false; }
+        // Only for that way of drawing, from the next picture on. From any thread.
+        virtual void setTexturePictures(TexturePictures pictures) { static_cast<void>(pictures); }
+        // Whether letters, icons and whatever else lies flat on the screen is drawn again larger, with its edges clean. The same.
+        virtual void setSharpArt(bool sharp) { static_cast<void>(sharp); }
+        // There is a new vblank in `display` (see bind), and nothing to draw after it yet: the picture before it is finished.
+        virtual void endPicture() {}
         // Returns once everything handed over so far has been processed (at once without `async`).
         virtual void waitIdle() = 0;
     };
@@ -76,6 +100,7 @@ namespace ps2gs
     GpuRenderer *AttachedGpuRenderer(const GS &gs);
     // Waits for the attached renderer, if there is one, to get through what it was handed (see GpuRenderer::waitIdle).
     void WaitGpuRendererIdle();
+    void EndGpuRendererPicture();
 
     // paraLLEl-GS on a Vulkan device of its own, with 1, 2, 4, 8 or 16 samples per pixel; nullptr when no device can
     // run it. Only in builds configured with PS2X_PARALLEL_GS_DIR.

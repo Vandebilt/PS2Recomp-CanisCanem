@@ -21,6 +21,11 @@ namespace ps2x::iop::detail
     {
     public:
         static constexpr uint32_t RamSize = 2u * 1024u * 1024u;
+        // Memory that the console does not have, right behind its own. Nobody finds it by asking for memory: it is only for whoever asks
+        // for a block at an address there (AllocSysMemory with mode 2), like a module that has been changed to need more.
+        static constexpr uint32_t ExtraBase = RamSize;
+        static constexpr uint32_t ExtraSize = 1024u * 1024u;
+        static constexpr uint32_t MappedSize = RamSize + ExtraSize;
         static constexpr uint32_t PhysicalMask = 0x1FFFFFFFu;
         static constexpr uint32_t ScratchBase = 0x1F800000u;
         static constexpr uint32_t ScratchSize = 0x400u;
@@ -55,12 +60,12 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint8_t read8(uint32_t address) const
         {
             const uint32_t phys = address & PhysicalMask;
-            return phys < RamSize ? m_ram[phys] : read8Slow(address);
+            return phys < MappedSize ? m_ram[phys] : read8Slow(address);
         }
         [[nodiscard]] uint16_t read16(uint32_t address) const
         {
             const uint32_t phys = address & PhysicalMask;
-            if (phys + 1u < RamSize)
+            if (phys + 1u < MappedSize)
             {
                 uint16_t value;
                 std::memcpy(&value, m_ram.data() + phys, sizeof(value));
@@ -71,7 +76,7 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t read32(uint32_t address) const
         {
             const uint32_t phys = address & PhysicalMask;
-            if ((phys & 3u) == 0u && phys + 3u < RamSize)
+            if ((phys & 3u) == 0u && phys + 3u < MappedSize)
             {
                 uint32_t value;
                 std::memcpy(&value, m_ram.data() + phys, sizeof(value));
@@ -82,7 +87,7 @@ namespace ps2x::iop::detail
         void write8(uint32_t address, uint8_t value)
         {
             const uint32_t phys = address & PhysicalMask;
-            if (phys < RamSize)
+            if (phys < MappedSize)
             {
                 m_ram[phys] = value;
                 m_owned[phys] = 1u;
@@ -93,7 +98,7 @@ namespace ps2x::iop::detail
         void write16(uint32_t address, uint16_t value)
         {
             const uint32_t phys = address & PhysicalMask;
-            if (phys + 1u < RamSize)
+            if (phys + 1u < MappedSize)
             {
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
                 m_owned[phys] = 1u;
@@ -105,7 +110,7 @@ namespace ps2x::iop::detail
         void write32(uint32_t address, uint32_t value)
         {
             const uint32_t phys = address & PhysicalMask;
-            if ((phys & 3u) == 0u && phys + 3u < RamSize)
+            if ((phys & 3u) == 0u && phys + 3u < MappedSize)
             {
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
                 std::memset(m_owned.data() + phys, 1, sizeof(value));

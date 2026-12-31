@@ -1,3 +1,4 @@
+#include "lib/ps2_log_writer.h"
 #include "lib/ps2_program_pages.h"
 #include "ps2_runtime.h"
 #include "games_database.h"
@@ -120,6 +121,7 @@ namespace
                                        std::cerr << "[terminate] non-std exception" << std::endl;
                                    }
                                }
+                               ps2_host::finishLog();
                                std::abort(); });
     }
 
@@ -165,8 +167,17 @@ namespace
     }
 }
 
+[[noreturn]] static void leave(int code)
+{
+    std::cout.flush();
+    std::cerr.flush();
+    ps2_host::finishLog();
+    std::_Exit(code);
+}
+
 int main(int argc, char *argv[])
 {
+    ps2_host::logThroughMemory();
     ps2_host::stayAwake();
     ps2_host::readProgramAhead();
 #if defined(__ANDROID__)
@@ -234,9 +245,7 @@ int main(int argc, char *argv[])
 #ifdef _DEBUG
         ps2_log::print_saved_location();
 #endif
-        std::cout.flush();
-        std::cerr.flush();
-        std::_Exit(0);
+        leave(0);
     }
     catch (const std::exception &e)
     {
@@ -247,7 +256,5 @@ int main(int argc, char *argv[])
         std::cerr << "[main] fatal exception: unknown" << std::endl;
     }
 
-    std::cout.flush();
-    std::cerr.flush();
-    std::_Exit(1);
+    leave(1);
 }

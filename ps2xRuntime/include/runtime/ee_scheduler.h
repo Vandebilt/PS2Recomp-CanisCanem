@@ -268,8 +268,8 @@ public:
     static constexpr uint32_t kGuestDispatchCycles = 8u;
     static constexpr uint64_t kDefaultTimeSliceCycles = 65536ull;
     // Guest checkpoints arrive every few dozen cycles; running the IOP that often spent more time in its scheduler and in threads
-    // that poll the clock than in the rest of the IRX code. This is 28 microseconds, far below what a SIF transfer takes.
-    static constexpr uint64_t kIopBatchEeCycles = 8192ull;
+    // that poll the clock than in the rest of the IRX code. This is 56 microseconds, far below what a SIF transfer takes.
+    static constexpr uint64_t kIopBatchEeCycles = 16384ull;
     // EE timer / IPU time is applied in batches of this many EE cycles (and wherever the exact value matters).
     static constexpr uint64_t kTimerBatchCycles = 256ull;
 

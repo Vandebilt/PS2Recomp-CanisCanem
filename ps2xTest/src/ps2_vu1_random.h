@@ -94,6 +94,7 @@ inline VU1RandomOutcome vu1RunRandom(VU1RandomMachine &machine, const VU1RandomP
     for (float &lane : s.acc)
         lane = static_cast<float>(static_cast<int32_t>(random() % 2001u) - 1000) * 0.25f;
     s.q = 0.75f;
+    s.p = 1.25f;
     s.i = 3.5f;
     s.mac = random() & 0xFFFFu;
     s.clip = random() & 0xFFFFFFu;
@@ -141,7 +142,7 @@ inline std::string vu1RandomDifference(const VU1RandomOutcome &expected, const V
         const uint32_t macA = a.mac & macMask, macB = b.mac & macMask, statusA = a.status & statusMask, statusB = b.status & statusMask;
         const uint32_t pendingA = a.branchPending ? a.branchTarget | 0x10000u : 0u, pendingB = b.branchPending ? b.branchTarget | 0x10000u : 0u;
         if (words("pc", &a.pc, &b.pc, 1u) || words("cycles", &a.cycles, &b.cycles, 2u) || words("vi", a.vi, b.vi, 16u) || words("vf", a.vf, b.vf, 128u) ||
-            words("acc", a.acc, b.acc, 4u) || words("q", &a.q, &b.q, 1u) || words("i", &a.i, &b.i, 1u) || words("mac", &macA, &macB, 1u) ||
+            words("acc", a.acc, b.acc, 4u) || words("q", &a.q, &b.q, 1u) || words("p", &a.p, &b.p, 1u) || words("i", &a.i, &b.i, 1u) || words("mac", &macA, &macB, 1u) ||
             words("status", &statusA, &statusB, 1u) || words("clip", &a.clip, &b.clip, 1u) || words("branch", &pendingA, &pendingB, 1u))
             return text;
         if (a.ebit != b.ebit)

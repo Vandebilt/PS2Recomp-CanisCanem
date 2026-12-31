@@ -1,7 +1,10 @@
 #include "iop_spu2.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace ps2x::iop::detail
 {
@@ -27,6 +30,22 @@ namespace ps2x::iop::detail
         constexpr uint32_t kRegAdmas = 0x1B0u;
         constexpr uint32_t kRegVoiceAddr = 0x1C0u;
         constexpr uint32_t kRegVoiceAddrEnd = kRegVoiceAddr + IopSpu2::kVoicesPerCore * 12u;
+        constexpr uint32_t kRegVmixEchoL = 0x18Cu;
+        constexpr uint32_t kRegVmixEchoR = 0x194u;
+        constexpr uint32_t kRegEchoStart = 0x2E0u; // where the work area of the echo begins (32 bits, like the ones that follow: high half first)
+        constexpr uint32_t kRegEchoSizeA = 0x2E4u;
+        constexpr uint32_t kRegEchoSizeB = 0x2E8u;
+        constexpr uint32_t kRegEchoSameL = 0x2ECu;
+        constexpr uint32_t kRegEchoComb1L = 0x2F4u;
+        constexpr uint32_t kRegEchoComb2L = 0x2FCu;
+        constexpr uint32_t kRegEchoSameFromL = 0x304u;
+        constexpr uint32_t kRegEchoCrossL = 0x30Cu;
+        constexpr uint32_t kRegEchoComb3L = 0x314u;
+        constexpr uint32_t kRegEchoComb4L = 0x31Cu;
+        constexpr uint32_t kRegEchoCrossFromL = 0x324u;
+        constexpr uint32_t kRegEchoPassAL = 0x32Cu;
+        constexpr uint32_t kRegEchoPassBL = 0x334u;
+        constexpr uint32_t kRegEchoEnd = 0x33Cu; // and where it ends: the high half only
         constexpr uint32_t kRegEndxLo = 0x340u;
         constexpr uint32_t kRegEndxHi = 0x342u;
         constexpr uint32_t kRegStatx = 0x344u;
@@ -36,14 +55,20 @@ namespace ps2x::iop::detail
         constexpr uint32_t kCoreVolumeStride = 0x28u;
         constexpr uint32_t kRegMvolL = 0x00u;
         constexpr uint32_t kRegMvolR = 0x02u;
+        constexpr uint32_t kRegEvolL = 0x04u;
+        constexpr uint32_t kRegEvolR = 0x06u;
         constexpr uint32_t kRegAvolL = 0x08u;
         constexpr uint32_t kRegAvolR = 0x0Au;
         constexpr uint32_t kRegBvolL = 0x0Cu;
         constexpr uint32_t kRegBvolR = 0x0Eu;
+        constexpr uint32_t kRegMvolxL = 0x10u;
+        constexpr uint32_t kRegMvolxR = 0x12u;
+        constexpr uint32_t kRegEchoGains = 0x14u; // ten of them: damping, four combs, walls, two all-passes, and what comes in on each side
         constexpr uint32_t kRegIrqInfo = 0x7C2u;
 
         constexpr uint16_t kAttrIrqEnable = 0x0040u;
         constexpr uint16_t kAttrCoreEnable = 0x8000u;
+        constexpr uint16_t kAttrEchoEnable = 0x0080u;
         constexpr uint16_t kStatxDmaReady = 0x0080u;
 
         constexpr uint8_t kFlagLoopEnd = 0x01u;
@@ -59,14 +84,28 @@ namespace ps2x::iop::detail
         }
 
         // Fixed volumes are 15-bit signed halves; sweeps are approximated by where they settle.
-        int32_t decodeVolume(uint16_t value)
+        // One sample of the generator that the envelopes and the slides of the volumes share, timed as documented for the PS1 SPU, which the
+        // SPU2 keeps. `rate` is 5 bits of shift and 2 of step. Says how much the level (0 to 0x7FFF) has to move now.
+        int32_t moveLevel(uint32_t rate, bool decrease, bool exponential, int32_t level, uint32_t &counter)
         {
-            if ((value & 0x8000u) == 0u)
-                return static_cast<int16_t>(static_cast<uint16_t>(value << 1u));
-            if ((value & 0x2000u) != 0u)
+            const int32_t shift = static_cast<int32_t>(rate >> 2u);
+            const int32_t stepBits = static_cast<int32_t>(rate & 3u);
+            int32_t step = decrease ? (-8 + stepBits) : (7 - stepBits);
+            uint32_t cycles = 1u << std::min(std::max(0, shift - 11), 30);
+            step = static_cast<int32_t>(static_cast<uint32_t>(step) << std::max(0, 11 - shift));
+            if (exponential && !decrease && level > 0x6000)
+                cycles *= 4u;
+            if (exponential && decrease)
+                step = (step * level) >> 15;
+            if (++counter < cycles)
                 return 0;
-            return (value & 0x1000u) != 0u ? -0x7FFF : 0x7FFF;
+            counter = 0u;
+            return step;
         }
+
+        // The filter between the 48000 samples a second of the mix and the 24000 of the echo, as documented for the PS1 SPU: all its odd
+        // terms are 0 but the one in the middle, 0x4000.
+        constexpr int32_t kHalfBand[20] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246, 10246, -2960, 1332, -616, 266, -103, 35, -10, 2, -1};
 
         uint32_t combineAddress(uint16_t hi, uint16_t lo)
         {
@@ -120,9 +159,22 @@ namespace ps2x::iop::detail
         return events;
     }
 
-    int32_t IopSpu2::globalVolume(uint32_t reg) const
+    void IopSpu2::Volume::set(uint16_t value)
     {
-        return decodeVolume(m_globals[reg / 2u]);
+        reg = value;
+        counter = 0u;
+        if (!slides())
+            level = static_cast<int16_t>(static_cast<uint16_t>(value << 1u));
+    }
+
+    void IopSpu2::Volume::tick()
+    {
+        // Bit 14 exponential, bit 13 down, bit 12 with the wave upside down.
+        const bool exponential = (reg & 0x4000u) != 0u, decrease = (reg & 0x2000u) != 0u;
+        const bool negative = decrease ? level < 0 : (reg & 0x1000u) != 0u;
+        const int32_t size = std::max(0, negative ? -level : level);
+        const int32_t moved = std::clamp(size + moveLevel(reg & 0x7Fu, decrease, exponential, size, counter), 0, 0x7FFF);
+        level = negative ? -moved : moved;
     }
 
     int32_t IopSpu2::plainVolume(uint32_t reg) const
@@ -142,7 +194,13 @@ namespace ps2x::iop::detail
             m_irqInfo = 0u;
             return info;
         }
-        return m_globals[(offset - kGlobalBase) / 2u];
+        const uint32_t reg = offset - kGlobalBase;
+        if (reg < 2u * kCoreVolumeStride && (reg % kCoreVolumeStride == kRegMvolxL || reg % kCoreVolumeStride == kRegMvolxR))
+        {
+            const Core &core = m_cores[reg / kCoreVolumeStride];
+            return static_cast<uint16_t>((reg % kCoreVolumeStride == kRegMvolxL ? core.masterLeft : core.masterRight).level);
+        }
+        return m_globals[reg / 2u];
     }
 
     void IopSpu2::write16(uint32_t phys, uint16_t value)
@@ -154,6 +212,15 @@ namespace ps2x::iop::detail
             return;
         }
         m_globals[(offset - kGlobalBase) / 2u] = value;
+        const uint32_t reg = offset - kGlobalBase;
+        if (reg < 2u * kCoreVolumeStride)
+        {
+            Core &core = m_cores[reg / kCoreVolumeStride];
+            if (reg % kCoreVolumeStride == kRegMvolL)
+                core.masterLeft.set(value);
+            else if (reg % kCoreVolumeStride == kRegMvolR)
+                core.masterRight.set(value);
+        }
     }
 
     uint16_t IopSpu2::readCore(uint32_t coreIndex, uint32_t reg)
@@ -167,9 +234,9 @@ namespace ps2x::iop::detail
             case 0x0A:
                 return static_cast<uint16_t>(voice.envelope);
             case 0x0C:
-                return static_cast<uint16_t>(voice.volumeLeft >> 1);
+                return static_cast<uint16_t>(voice.left.level);
             case 0x0E:
-                return static_cast<uint16_t>(voice.volumeRight >> 1);
+                return static_cast<uint16_t>(voice.right.level);
             default:
                 return core.regs[reg / 2u];
             }
@@ -236,12 +303,10 @@ namespace ps2x::iop::detail
             switch (reg & 0x0Fu)
             {
             case 0x00:
-                voice.volumeLeftReg = value;
-                voice.volumeLeft = decodeVolume(value);
+                voice.left.set(value);
                 break;
             case 0x02:
-                voice.volumeRightReg = value;
-                voice.volumeRight = decodeVolume(value);
+                voice.right.set(value);
                 break;
             case 0x04:
                 voice.pitch = std::min<uint16_t>(value, 0x3FFFu);
@@ -400,6 +465,17 @@ namespace ps2x::iop::detail
     void IopSpu2::loadBlock(uint32_t coreIndex, Voice &voice, uint32_t voiceIndex)
     {
         Core &core = m_cores[coreIndex];
+        // PS2X_SOUND_LOG=1: each voice that begins, with its second block, which is enough to find on the disc where it comes from.
+        static const bool log = std::getenv("PS2X_SOUND_LOG") != nullptr;
+        if (log && voice.fresh)
+        {
+            char data[33];
+            for (uint32_t i = 0; i < 16u; ++i)
+                std::snprintf(data + i * 2u, 3u, "%02x", m_ram[(voice.startAddress + 8u + i / 2u) & kRamMask] >> ((i & 1u) * 8u) & 0xFFu);
+            std::fprintf(stderr, "[voice] %.3f c%u v%02u pitch %04x volume %04x %04x adsr %04x %04x start %05x data %s\n",
+                         static_cast<double>(m_framesMade) / 48000.0, coreIndex, voiceIndex, voice.pitch, voice.left.reg, voice.right.reg,
+                         voice.adsr1, voice.adsr2, voice.startAddress, data);
+        }
         if (!voice.fresh)
         {
             if ((voice.blockFlags & kFlagLoopEnd) != 0u)
@@ -476,20 +552,9 @@ namespace ps2x::iop::detail
             return;
         }
 
-        // Envelope timing as documented for the PS1 SPU, which the SPU2 voices keep.
-        const int32_t shift = static_cast<int32_t>(rate >> 2u);
-        const int32_t stepBits = static_cast<int32_t>(rate & 3u);
-        int32_t step = decrease ? (-8 + stepBits) : (7 - stepBits);
-        uint32_t cycles = 1u << std::min(std::max(0, shift - 11), 30);
-        step = static_cast<int32_t>(static_cast<uint32_t>(step) << std::max(0, 11 - shift));
-        if (exponential && !decrease && voice.envelope > 0x6000)
-            cycles *= 4u;
-        if (exponential && decrease)
-            step = (step * voice.envelope) >> 15;
-
-        if (++voice.envelopeCounter < cycles)
+        const int32_t step = moveLevel(rate, decrease, exponential, voice.envelope, voice.envelopeCounter);
+        if (voice.envelopeCounter != 0u)
             return;
-        voice.envelopeCounter = 0u;
         voice.envelope = std::clamp(voice.envelope + step, 0, 0x7FFF);
 
         switch (voice.phase)
@@ -520,7 +585,8 @@ namespace ps2x::iop::detail
     bool IopSpu2::startDma(uint32_t coreIndex, uint32_t madr, uint32_t bytes, bool toSpu)
     {
         Core &core = m_cores[coreIndex & 1u];
-        madr &= 0x1FFFFFu;
+        if (madr >= m_iopRam.size()) // the memory repeats itself; what is behind it, if there is anything, does not
+            madr &= 0x1FFFFFu;
         if (toSpu && (core.admas & (1u << coreIndex)) != 0u)
         {
             core.adma = {true, madr, bytes};
@@ -584,10 +650,134 @@ namespace ps2x::iop::detail
         }
     }
 
+    int32_t IopSpu2::echoSample(const Echo &echo, uint32_t side)
+    {
+        // Back up to 48000 a second: between each two of its samples, the filter works out the one that is missing.
+        const uint32_t last = echo.frame - 1u;
+        const auto &made = echo.out[side];
+        if ((last & 1u) != 0u)
+            return made[((last - 19u) >> 1u) & 31u];
+        int32_t sum = 0;
+        for (uint32_t i = 0; i < 20u; ++i)
+            sum += kHalfBand[i] * made[((last >> 1u) - i) & 31u];
+        return clamp16(sum >> 14);
+    }
+
+    // Takes in a sample of what is chosen for the echo and, every other one, moves the echo on: reflections on the same wall and on the one
+    // across, four combs and two all-passes, as documented for the PS1 SPU, in memory of the core that turns round.
+    void IopSpu2::stepEcho(uint32_t coreIndex, int32_t left, int32_t right)
+    {
+        Core &core = m_cores[coreIndex];
+        Echo &echo = core.echo;
+        const uint32_t frame = echo.frame++;
+        echo.in[0][frame & 63u] = static_cast<int16_t>(left);
+        echo.in[1][frame & 63u] = static_cast<int16_t>(right);
+        if ((frame & 1u) != 0u)
+            return;
+
+        const auto address = [&core](uint32_t reg)
+        { return combineAddress(core.regs[reg / 2u], core.regs[reg / 2u + 1u]) & kRamMask; };
+        const uint32_t start = address(kRegEchoStart), end = (static_cast<uint32_t>(core.regs[kRegEchoEnd / 2u]) << 16u | 0xFFFFu) & kRamMask;
+        auto &madeL = echo.out[0][(frame >> 1u) & 31u];
+        auto &madeR = echo.out[1][(frame >> 1u) & 31u];
+        madeL = 0;
+        madeR = 0;
+        if (start >= end)
+            return;
+        const uint32_t size = end - start + 1u;
+        if (++echo.position >= size)
+            echo.position = 0u;
+
+        const uint16_t *const gains = &m_globals[(kCoreVolumeStride * coreIndex + kRegEchoGains) / 2u];
+        const auto gain = [gains](uint32_t i) { return static_cast<int32_t>(static_cast<int16_t>(gains[i])); };
+        const auto times = [](int32_t a, int32_t b) { return (a * b) >> 15; };
+        const auto at = [&](uint32_t offset) -> uint16_t & { return m_ram[start + (echo.position + offset) % size]; };
+        const auto read = [&](uint32_t offset) { return static_cast<int32_t>(static_cast<int16_t>(at(offset))); };
+        const bool enabled = (core.attr & kAttrEchoEnable) != 0u;
+        const auto write = [&](uint32_t offset, int32_t value)
+        {
+            if (enabled)
+                at(offset) = static_cast<uint16_t>(value);
+        };
+
+        const uint32_t sizeA = address(kRegEchoSizeA), sizeB = address(kRegEchoSizeB);
+        for (uint32_t side = 0; side < 2u; ++side)
+        {
+            const uint32_t here = side * 4u, across = 4u - here; // the registers of the right side come after those of the left
+            int32_t in = 0;
+            const auto &taps = echo.in[side];
+            for (uint32_t i = 0; i < 20u; ++i)
+                in += kHalfBand[i] * taps[(frame - 2u * i) & 63u];
+            in += 0x4000 * taps[(frame - 19u) & 63u];
+            in = times(clamp16(in >> 15), gain(8u + side));
+
+            const auto reflect = [&](uint32_t to, uint32_t from)
+            {
+                const uint32_t offset = address(to);
+                const int32_t before = read(offset + size - 1u);
+                const int32_t wanted = clamp16(in + times(read(address(from)), gain(5u)));
+                write(offset, clamp16(before + times(clamp16(wanted - before), gain(0u))));
+            };
+            reflect(kRegEchoSameL + here, kRegEchoSameFromL + here);
+            reflect(kRegEchoCrossL + here, kRegEchoCrossFromL + across);
+        }
+        for (uint32_t side = 0; side < 2u; ++side)
+        {
+            const uint32_t here = side * 4u;
+            int32_t sound = clamp16(times(read(address(kRegEchoComb1L + here)), gain(1u)) + times(read(address(kRegEchoComb2L + here)), gain(2u)) +
+                                    times(read(address(kRegEchoComb3L + here)), gain(3u)) + times(read(address(kRegEchoComb4L + here)), gain(4u)));
+            const auto pass = [&](uint32_t reg, uint32_t back, int32_t amount)
+            {
+                const uint32_t offset = address(reg);
+                const int32_t old = read(offset + size - back % size);
+                const int32_t kept = clamp16(sound - times(old, amount));
+                write(offset, kept);
+                sound = clamp16(old + times(kept, amount));
+            };
+            pass(kRegEchoPassAL + here, sizeA, gain(6u));
+            pass(kRegEchoPassBL + here, sizeB, gain(7u));
+            (side == 0u ? madeL : madeR) = static_cast<int16_t>(sound);
+        }
+    }
+
     void IopSpu2::generate(uint32_t frames, std::vector<int16_t> &out)
     {
         out.reserve(out.size() + frames * 2u);
-        for (uint32_t frame = 0; frame < frames; ++frame)
+        // PS2X_SOUND_LOG=1 also says, once a second, how loud everything is set: the masters and what each voice in use has.
+        static const bool log = std::getenv("PS2X_SOUND_LOG") != nullptr;
+        if (log && m_framesMade / 48000u != (m_framesMade + frames) / 48000u)
+        {
+            for (uint32_t coreIndex = 0; coreIndex < 2u; ++coreIndex)
+            {
+                const Core &core = m_cores[coreIndex];
+                std::string line = "[mix] " + std::to_string((m_framesMade + frames) / 48000u) + " c" + std::to_string(coreIndex);
+                char one[64];
+                const uint16_t *const set = &m_globals[kCoreVolumeStride * coreIndex / 2u];
+                std::snprintf(one, sizeof(one), " master %04x %04x other %04x %04x input %04x %04x", set[kRegMvolL / 2u], set[kRegMvolR / 2u], set[kRegAvolL / 2u],
+                              set[kRegAvolR / 2u], set[kRegBvolL / 2u], set[kRegBvolR / 2u]);
+                line += one;
+                std::snprintf(one, sizeof(one), " attr %04x mix %04x echo %04x %04x", core.attr, core.regs[kRegMmix / 2u], set[2], set[3]);
+                line += one;
+                for (uint32_t reg = 0x18Cu; reg < 0x33Eu; reg = reg == 0x18Eu ? 0x194u : reg == 0x196u ? 0x2E0u : reg + 2u)
+                {
+                    std::snprintf(one, sizeof(one), "%s%04x", reg == 0x18Cu || reg == 0x194u || reg == 0x2E0u ? " " : reg >= 0x2E4u && (reg & 2u) == 0u ? "," : "", core.regs[reg / 2u]);
+                    line += one;
+                }
+                for (uint32_t i = 0x14u / 2u; i < kCoreVolumeStride / 2u; ++i)
+                {
+                    std::snprintf(one, sizeof(one), " %04x", set[i]);
+                    line += one;
+                }
+                for (uint32_t i = 0; i < kVoicesPerCore; ++i)
+                    if (const Voice &voice = core.voices[i]; voice.phase != Phase::Off && (voice.left.reg | voice.right.reg) != 0u)
+                    {
+                        std::snprintf(one, sizeof(one), " v%02u:%04x/%04x@%04x*%04x", i, voice.left.reg, voice.right.reg, voice.pitch, static_cast<unsigned>(voice.envelope));
+                        line += one;
+                    }
+                std::fputs((line + "\n").c_str(), stderr);
+            }
+        }
+        for (uint32_t frame = 0; frame < frames; ++frame, ++m_framesMade)
         {
             if (m_admaFrame == 0u)
             {
@@ -602,11 +792,19 @@ namespace ps2x::iop::detail
                 Core &core = m_cores[coreIndex];
                 const uint32_t vmixL = core.regs[kRegVmixL / 2u] | (static_cast<uint32_t>(core.regs[kRegVmixL / 2u + 1u]) << 16u);
                 const uint32_t vmixR = core.regs[kRegVmixR / 2u] | (static_cast<uint32_t>(core.regs[kRegVmixR / 2u + 1u]) << 16u);
+                const uint32_t echoVoicesL = core.regs[kRegVmixEchoL / 2u] | (static_cast<uint32_t>(core.regs[kRegVmixEchoL / 2u + 1u]) << 16u);
+                const uint32_t echoVoicesR = core.regs[kRegVmixEchoR / 2u] | (static_cast<uint32_t>(core.regs[kRegVmixEchoR / 2u + 1u]) << 16u);
                 int32_t dryL = 0;
                 int32_t dryR = 0;
+                int32_t wetL = 0;
+                int32_t wetR = 0;
                 for (uint32_t i = 0; i < kVoicesPerCore; ++i)
                 {
                     Voice &voice = core.voices[i];
+                    if (voice.left.slides())
+                        voice.left.tick();
+                    if (voice.right.slides())
+                        voice.right.tick();
                     if (voice.phase == Phase::Off)
                         continue;
 
@@ -624,10 +822,16 @@ namespace ps2x::iop::detail
                     const int32_t sample = voice.previous + (((voice.current - voice.previous) * fraction) >> 12);
                     const int32_t value = (sample * voice.envelope) >> 15;
                     tickEnvelope(voice);
+                    const int32_t valueL = (value * voice.left.level) >> 15;
+                    const int32_t valueR = (value * voice.right.level) >> 15;
                     if ((vmixL & (1u << i)) != 0u)
-                        dryL += (value * voice.volumeLeft) >> 15;
+                        dryL += valueL;
                     if ((vmixR & (1u << i)) != 0u)
-                        dryR += (value * voice.volumeRight) >> 15;
+                        dryR += valueR;
+                    if ((echoVoicesL & (1u << i)) != 0u)
+                        wetL += valueL;
+                    if ((echoVoicesR & (1u << i)) != 0u)
+                        wetR += valueR;
                 }
 
                 const uint32_t volumes = kCoreVolumeStride * coreIndex;
@@ -652,9 +856,25 @@ namespace ps2x::iop::detail
                 if (mmix & 0x0004u)
                     right += extR;
 
+                // A core whose echo is off and cannot be heard does not work on it.
+                const int32_t echoL = plainVolume(volumes + kRegEvolL);
+                const int32_t echoR = plainVolume(volumes + kRegEvolR);
+                if ((core.attr & kAttrEchoEnable) != 0u || echoL != 0 || echoR != 0)
+                {
+                    const int32_t goesInL = ((mmix & 0x0200u) ? clamp16(wetL) : 0) + ((mmix & 0x0020u) ? inputL : 0) + ((mmix & 0x0002u) ? extL : 0);
+                    const int32_t goesInR = ((mmix & 0x0100u) ? clamp16(wetR) : 0) + ((mmix & 0x0010u) ? inputR : 0) + ((mmix & 0x0001u) ? extR : 0);
+                    stepEcho(coreIndex, clamp16(goesInL), clamp16(goesInR));
+                    left += (echoSample(core.echo, 0u) * echoL) >> 15;
+                    right += (echoSample(core.echo, 1u) * echoR) >> 15;
+                }
+
                 // Core 0's output feeds core 1's external input; core 1's output is the DAC.
-                const int32_t masteredL = clamp16((clamp16(left) * globalVolume(volumes + kRegMvolL)) >> 15);
-                const int32_t masteredR = clamp16((clamp16(right) * globalVolume(volumes + kRegMvolR)) >> 15);
+                if (core.masterLeft.slides())
+                    core.masterLeft.tick();
+                if (core.masterRight.slides())
+                    core.masterRight.tick();
+                const int32_t masteredL = clamp16((clamp16(left) * core.masterLeft.level) >> 15);
+                const int32_t masteredR = clamp16((clamp16(right) * core.masterRight.level) >> 15);
                 external[0] = masteredL;
                 external[1] = masteredR;
                 result[0] = masteredL;

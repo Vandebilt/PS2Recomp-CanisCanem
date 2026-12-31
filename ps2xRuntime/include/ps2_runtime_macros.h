@@ -1,5 +1,6 @@
 #ifndef PS2_RUNTIME_MACROS_H
 #define PS2_RUNTIME_MACROS_H
+#include <array>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -167,6 +168,38 @@ inline bool ps2_fspecial(float x)
     return t != 0u && (t - 0x00800000u) >= 0x7F000000u;
 }
 
+// The console drops the digits that do not fit in a result, and so does the thread that runs the game (see PS2X_EE_ROUND). Then what
+// does not fit in a float of this computer comes out as the largest one there is, not as infinity.
+inline bool ps2_fmost(float x)
+{
+    return (std::bit_cast<uint32_t>(x) & 0x7FFFFFFFu) == 0x7F7FFFFFu;
+}
+
+// What the adder of the console takes of each number: all of the larger one and, of the other, only as many digits as the larger one
+// has and one more. The rest is dropped before, not after: something tiny taken away from a number leaves it as it was.
+inline constexpr std::array<uint32_t, 512> kPs2AdderKeeps = []
+{
+    std::array<uint32_t, 512> keeps{};
+    for (int i = 0; i < 512; ++i) // 256 and how much larger the exponent of the other one is
+        keeps[static_cast<size_t>(i)] = i <= 256 ? 0xFFFFFFFFu : i >= 256 + 25 ? 0x80000000u : 0xFFFFFFFFu << (i - 257);
+    return keeps;
+}();
+
+inline void ps2_falign(float &a, float &b)
+{
+    const uint32_t ua = std::bit_cast<uint32_t>(a), ub = std::bit_cast<uint32_t>(b);
+    const int more = static_cast<int>(ua >> 23 & 0xFFu) - static_cast<int>(ub >> 23 & 0xFFu);
+    a = std::bit_cast<float>(ua & kPs2AdderKeeps[static_cast<size_t>(256 - more)]);
+    b = std::bit_cast<float>(ub & kPs2AdderKeeps[static_cast<size_t>(256 + more)]);
+}
+
+// But quotients and roots go to the nearest float. This one is still a double, with no more digits than a float has.
+inline double ps2_dnearest(double exact)
+{
+    const uint64_t half = (std::bit_cast<uint64_t>(exact) & 0xFFF0000000000000ull) - (24ull << 52); // of the last of those digits
+    return std::bit_cast<double>(std::bit_cast<uint64_t>(exact + std::bit_cast<double>(half)) & ~0x1FFFFFFFull);
+}
+
 inline double ps2_to_double(float x)
 {
     uint32_t b = std::bit_cast<uint32_t>(x);
@@ -202,7 +235,7 @@ PS2_FLOAT_NOINLINE inline float ps2_fadd_slow(float a, float b)
 {
     // Zero operands and results end up here too; the host result is right for them.
     const float r = a + b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
+    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r) | ps2_fmost(r)))
         return r;
     return ps2_from_double(ps2_to_double(a) + ps2_to_double(b));
 }
@@ -211,7 +244,7 @@ PS2_FLOAT_NOINLINE inline float ps2_fsub_slow(float a, float b)
 {
     // Zero operands and results end up here too; the host result is right for them.
     const float r = a - b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
+    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r) | ps2_fmost(r)))
         return r;
     return ps2_from_double(ps2_to_double(a) - ps2_to_double(b));
 }
@@ -220,7 +253,7 @@ PS2_FLOAT_NOINLINE inline float ps2_fmul_slow(float a, float b)
 {
     // Zero operands and results end up here too; the host result is right for them.
     const float r = a * b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
+    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r) | ps2_fmost(r)))
         return r;
     return ps2_from_double(ps2_to_double(a) * ps2_to_double(b));
 }
@@ -232,10 +265,8 @@ PS2_FLOAT_NOINLINE inline float ps2_fdiv_slow(float a, float b)
     const uint32_t ub = std::bit_cast<uint32_t>(b);
     if ((ub & PS2_FLOAT_EXP_MASK) == 0u)
         return std::bit_cast<float>(((ua ^ ub) & PS2_FLOAT_SIGN_MASK) | PS2_FLOAT_MAX_BITS);
-    const float r = a / b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
-        return r;
-    return ps2_from_double(ps2_to_double(a) / ps2_to_double(b));
+    const double r = ps2_to_double(a) / ps2_to_double(b);
+    return ps2_from_double(std::fabs(r) < 0x1p-126 ? r : ps2_dnearest(r));
 }
 
 // sqrt(|ft|); the result is never negative, sqrt(-0) is +0.
@@ -243,7 +274,7 @@ PS2_FLOAT_NOINLINE inline float ps2_fsqrt_slow(float a)
 {
     if ((std::bit_cast<uint32_t>(a) & PS2_FLOAT_EXP_MASK) == 0u)
         return 0.0f;
-    return ps2_from_double(std::sqrt(std::fabs(ps2_to_double(a))));
+    return ps2_from_double(ps2_dnearest(std::sqrt(std::fabs(ps2_to_double(a)))));
 }
 
 // fs / sqrt(|ft|). The sign of ft is ignored everywhere, so a zero ft gives +-max with the sign of fs alone.
@@ -252,27 +283,25 @@ PS2_FLOAT_NOINLINE inline float ps2_frsqrt_slow(float a, float b)
     if ((std::bit_cast<uint32_t>(b) & PS2_FLOAT_EXP_MASK) == 0u)
         return std::bit_cast<float>((std::bit_cast<uint32_t>(a) & PS2_FLOAT_SIGN_MASK) | PS2_FLOAT_MAX_BITS);
     // The root is rounded to a float before the division, as on the hardware.
-    const float root = ps2_from_double(std::sqrt(std::fabs(ps2_to_double(b))));
-    return ps2_from_double(ps2_to_double(a) / static_cast<double>(root));
+    const float root = ps2_from_double(ps2_dnearest(std::sqrt(std::fabs(ps2_to_double(b)))));
+    const double r = ps2_to_double(a) / static_cast<double>(root);
+    return ps2_from_double(std::fabs(r) < 0x1p-126 ? r : ps2_dnearest(r));
 }
 
-// True when a, b and the host result r are all normal numbers, so r is also the PS2 result.
-inline bool ps2_fall_normal(float a, float b, float r)
-{
-    // Doubling drops the sign; adding one exponent step wraps exponent 255 round to 0 next to exponent 0.
-    const uint32_t sa = std::bit_cast<uint32_t>(a) * 2u + 0x01000000u;
-    const uint32_t sb = std::bit_cast<uint32_t>(b) * 2u + 0x01000000u;
-    const uint32_t sr = std::bit_cast<uint32_t>(r) * 2u + 0x01000000u;
-    uint32_t lowest = sa < sb ? sa : sb;
-    lowest = lowest < sr ? lowest : sr;
-    return lowest >= 0x02000000u;
-}
-
-// The same test on the result alone. An exponent-255 operand always leaves exponent 255 in the host result
-// of an addition, subtraction or multiplication (Inf or NaN), so this finds those operands as well.
+// True when the host result r is an ordinary number, and not the largest one either (see ps2_fmost). An exponent-255 operand always
+// leaves exponent 255 in the host result of an addition, subtraction or multiplication (Inf or NaN), so this finds those operands as well.
 inline bool ps2_fnormal(float r)
 {
-    return (std::bit_cast<uint32_t>(r) * 2u + 0x01000000u) >= 0x02000000u;
+    // Doubling drops the sign; adding one exponent step and a bit wraps exponent 255 and the largest number round to 0, next to exponent 0.
+    return (std::bit_cast<uint32_t>(r) * 2u + 0x01000002u) >= 0x02000002u;
+}
+
+// The same of r, and of a and b that they are normal, so r is also the PS2 result.
+inline bool ps2_fall_normal(float a, float b, float r)
+{
+    const uint32_t sa = std::bit_cast<uint32_t>(a) * 2u + 0x01000000u;
+    const uint32_t sb = std::bit_cast<uint32_t>(b) * 2u + 0x01000000u;
+    return (sa < sb ? sa : sb) >= 0x02000000u && ps2_fnormal(r);
 }
 
 // A zero result (x - x, 0 * y, underflow) is common. When both operands are ordinary numbers the host value is
@@ -284,12 +313,14 @@ inline bool ps2_fzero(float a, float b, float r)
 
 inline float ps2_fadd(float a, float b)
 {
+    ps2_falign(a, b);
     const float r = a + b;
     return (ps2_fnormal(r) || ps2_fzero(a, b, r)) ? r : ps2_fadd_slow(a, b);
 }
 
 inline float ps2_fsub(float a, float b)
 {
+    ps2_falign(a, b);
     const float r = a - b;
     return (ps2_fnormal(r) || ps2_fzero(a, b, r)) ? r : ps2_fsub_slow(a, b);
 }
@@ -302,19 +333,20 @@ inline float ps2_fmul(float a, float b)
 
 inline float ps2_fdiv(float a, float b)
 {
-    const float r = a / b;
+    const float r = static_cast<float>(ps2_dnearest(static_cast<double>(a) / static_cast<double>(b)));
     return ps2_fall_normal(a, b, r) ? r : ps2_fdiv_slow(a, b);
 }
 
 inline float ps2_fsqrt(float a)
 {
-    const float r = std::sqrt(a);
+    const float r = static_cast<float>(ps2_dnearest(std::sqrt(static_cast<double>(a))));
     return ps2_fall_normal(a, a, r) ? r : ps2_fsqrt_slow(a);
 }
 
 inline float ps2_frsqrt(float a, float b)
 {
-    const float r = a / std::sqrt(b);
+    const double root = ps2_dnearest(std::sqrt(static_cast<double>(b)));
+    const float r = static_cast<float>(ps2_dnearest(static_cast<double>(a) / root));
     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
 }
 

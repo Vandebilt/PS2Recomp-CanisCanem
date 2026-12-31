@@ -98,7 +98,7 @@ void main()
         // does not move (what is far away, the ground, and any distance in between) and of what its neighbours of the smaller level found,
         // and then around it. What goes its own way has to look clearly better: branches and tiles have many likenesses.
         static constexpr const char *kFind = R"(#version 330
-uniform sampler2D texture0; uniform sampler2D before; uniform sampler2D coarse; uniform vec2 size; uniform int first; out vec4 found;
+uniform sampler2D texture0; uniform sampler2D before; uniform sampler2D coarse; uniform vec2 size; uniform int first; uniform int last; out vec4 found;
 uniform int guided; uniform vec3 turn[3]; uniform vec3 walk; uniform vec3 down; uniform float height;
 vec2 uv, px, best; vec3 far; float least, place = -1.0;
 float differ(vec2 f)
@@ -141,14 +141,15 @@ void main()
     }
     else
     {
-        for (int i = 0; i < 9; ++i)
+        // The last level has the most points and the least to find.
+        for (int i = 0; i < 9; i += last == 1 ? 2 : 1)
         {
             vec2 f = texture(coarse, uv + vec2(i % 3 - 1, i / 3 - 1) * px * 2.0).xy;
             if (guided == 1) tryScene(nearnessOf(f));
             tryAlone(f, 0.0);
         }
     }
-    for (float s = 1.0; s > 0.2; s *= 0.5)
+    for (float s = last == 1 ? 0.5 : 1.0; s > 0.2; s *= 0.5)
     {
         if (place >= 0.0 && stride > 0.0) { float middle = place; tryScene(middle + stride * s); tryScene(max(middle - stride * s, 0.0)); }
         vec2 middle = best;
@@ -363,10 +364,11 @@ void main()
             for (int level = kLevels - 1; level >= 0; --level)
             {
                 const size_t i = static_cast<size_t>(level);
-                const int first = level == kLevels - 1 ? 1 : 0;
+                const int first = level == kLevels - 1 ? 1 : 0, last = level == 0 ? 1 : 0;
                 pass(m_find, level == 0 ? m_loose : m_flow[i], now[i].texture, [&](const Shader &s)
                      {
                          SetShaderValue(s, GetShaderLocation(s, "first"), &first, SHADER_UNIFORM_INT);
+                         SetShaderValue(s, GetShaderLocation(s, "last"), &last, SHADER_UNIFORM_INT);
                          guide(s);
                          SetShaderValueTexture(s, GetShaderLocation(s, "before"), before[i].texture);
                          SetShaderValueTexture(s, GetShaderLocation(s, "coarse"), first != 0 ? before[i].texture : m_flow[i + 1u].texture);

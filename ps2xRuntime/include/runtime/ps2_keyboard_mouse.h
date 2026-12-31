@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <utility>
 
 // Keyboard and mouse as a DualShock. The window thread samples the keys and adds up the mouse motion; what the pad says is
 // worked out here, without the host's libraries, so that it can be tested.
@@ -61,6 +62,9 @@ namespace ps2_host
             return static_cast<uint8_t>(128 + best);
         }
 
+        // All of it, for whoever turns without a stick.
+        double rest() { return std::exchange(m_pending, 0.0); }
+
     private:
         static constexpr double kCarrySeconds = 0.12;
         double m_pending = 0.0;
@@ -79,10 +83,14 @@ namespace ps2_host
     inline std::atomic<bool> mouseInvertY{false};
     // While the settings menu is open the keys, the mouse and the pad are not for the game.
     inline std::atomic<bool> menuOpen{false};
+    // Whether the last thing pressed was on a pad.
+    inline std::atomic<bool> playsWithPad{false};
 
     class KeyBindings;
     // Window thread, once per host frame: reads the keys and the mouse, and keeps the pointer inside the window while it has the focus.
     void pollKeyboardMouse(const KeyBindings &bindings);
+    // What the mouse has moved, in counts of its sensor.
+    void moveMouse(float x, float y);
     // The pad for the frame the game is about to work out.
     KeyboardMousePad keyboardMousePad();
 }

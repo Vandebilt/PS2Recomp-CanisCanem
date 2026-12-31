@@ -37,6 +37,10 @@ namespace ps2gfx
 
     void submit(Job &&job);
 
+    // The game's handlers of a vblank have run. If they have put up another picture, that one is finished, and whoever shows it can have it
+    // now instead of when the first graphics of the next one come.
+    void vblankOver(PS2Memory &memory);
+
     // An empty buffer with room for `bytes`, for the data of a job. The buffers of the jobs that have run are used again: a frame
     // takes megabytes, and fresh memory for them costs more than the copy.
     std::vector<uint8_t> takeBuffer(size_t bytes);
@@ -45,6 +49,9 @@ namespace ps2gfx
     void waitIdle();
     // The same, but only if `memory` is the one being deferred.
     void waitIdle(const PS2Memory &memory);
+
+    // The nanoseconds that the worker has worked since the program began.
+    uint64_t worked();
 
     // Work queued or running; the host presentation thread must not read live VRAM then.
     bool busy();

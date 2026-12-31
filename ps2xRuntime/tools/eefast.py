@@ -49,6 +49,13 @@ def parse(text):
             out[-1].lines.append(line.strip())
     if not out or out[0].pc != start:
         raise Unsupported('does not begin at its address')
+    # bc0f and the like ask whether the DMA is done, which here it always is: the translation knows that the branch is not taken
+    for n in range(len(out) - 1, -1, -1):
+        i = out[n]
+        if i.raw >> 26 == 0x10 and i.raw >> 21 & 31 == 8 and re.search(r' = \(false\);', ' '.join(i.lines)) and '(Delay Slot)' not in ' '.join(i.lines):
+            i.raw, i.lines = 0, []
+            if n + 1 < len(out) and out[n + 1].pc == i.pc + 8:
+                out.insert(n + 1, Ins(i.pc + 4, 0))  # a nop, or the translation would have it
     if out[-1].lines and out[-1].lines[-1] == '}':
         out[-1].lines.pop()  # that one closes the C++ function
     return start, end, out, resumes
@@ -92,7 +99,20 @@ class Rewriter:
         t = re.sub(r'\s*//.*$', '', text).strip()
         if not t:
             return []
+        # after a division by zero, which no game survives: whatever the registers hold by then
+        if t == 'runtime->handleBreak(rdram, ctx);':
+            return [Stmt('ctx->pc = 0x%Xu; runtime->handleBreak(rdram, ctx);' % pc, pc)]
+        # additions that raise an exception when they overflow: nobody waits for it, and assemblers use them to move a register to another
+        t = re.sub(r'^\{ uint32_t tmp; bool ov; ADD32_OV\(GPR_U32\(ctx, (\d+)\), \(int32_t\)(-?\d+), tmp, ov\); if \(ov\) runtime->SignalException\(ctx, EXCEPTION_INTEGER_OVERFLOW\); else SET_GPR_S32\(ctx, (\d+), \(int32_t\)tmp\); \}$',
+                   lambda m: 'SET_GPR_S32(ctx, %s, (int32_t)ADD32(GPR_U32(ctx, %s), %d));' % (m.group(3), m.group(1), int(m.group(2)) & 0xFFFFFFFF), t)
+        t = re.sub(r'^\{\s*int32_t rs_val = GPR_S32\(ctx, (\d+)\);\s*int32_t rt_val = GPR_S32\(ctx, (\d+)\);\s*int64_t result = \(int64_t\)rs_val ([+-]) \(int64_t\)rt_val;\s*if \(result > INT32_MAX \|\| result < INT32_MIN\) \{'
+                   r'\s*runtime->SignalException\(ctx, EXCEPTION_INTEGER_OVERFLOW\);\s*\} else \{\s*SET_GPR_S32\(ctx, (\d+), \(int32_t\)result\);\s*\}\s*\}$',
+                   lambda m: 'SET_GPR_S32(ctx, %s, (int32_t)%s(GPR_U32(ctx, %s), GPR_U32(ctx, %s)));' % (m.group(4), 'ADD32' if m.group(3) == '+' else 'SUB32', m.group(1), m.group(2)), t)
         rest = re.sub(r'runtime->(?:Load|Store)\d+\(rdram, ctx, 0x7000[0-3][0-9A-Fa-f]{3}u', '', t)  # the scratchpad is only memory
+        devices = re.search(r'// MMIO: 0x1000[0-9a-f]{4}\b', text)  # registers of the DMA and the timers, which know nothing of the context
+        if devices:
+            rest = re.sub(r'runtime->(?:Load|Store)\d+\(rdram, ctx, ', '(', rest)
+        rest = rest.replace('runtime->eeScheduler().eeCycle()', '')  # nor does the clock
         for bad in ('handleSyscall', 'handleBreak', 'ps2_syscalls::', 'ps2_stubs::', 'getRegU32', 'getenv', 'runtime->', 'goto ', 'return'):
             if bad in rest:
                 raise Unsupported(bad + ' at %x' % pc)
@@ -167,7 +187,7 @@ class Rewriter:
         t = re.sub(r'(?<!FAST_)\bREAD(8|16|32|64)\(', r'EE_R\1(', t)
         t = re.sub(r'(?<!FAST_)\bWRITE(8|16|32|64)\(', r'EE_W\1(', t)
         t = re.sub(r'\b(EE_[RW]\d+|EE_SQV?|EE_LQV|EE_LQ\(r\d+, q\d+, |)\(?ADD32\(uint32_t\(r(29|28)\), (\d+)\)', lambda m: near(m) if m.group(1) else m.group(0), t)
-        return [Stmt(t, pc)]
+        return [Stmt('ctx->pc = 0x%Xu; ' % pc + t if devices else t, pc)]
 
     def touch(self, offset, size):
         self.low, self.high = min(self.low, offset), max(self.high, offset + size)
@@ -183,15 +203,19 @@ class Block:
     def __init__(self, pc):
         self.pc, self.stmts, self.term, self.next = pc, [], None, None
         self.label = False
+        self.tick = TICK_LOOP
 
 
 class Function:
-    def __init__(self, name, text, gp, more=()):
-        """`more`: the generated files that follow, when the recompiler cut the function into pieces (see `whole`)."""
+    def __init__(self, name, text, gp, more=(), start=None):
+        """`more`: the generated files that follow, when the recompiler cut the function into pieces (see `whole`). `start`: where it begins,
+        when it is inside of the one that this file has."""
         self.name = name
         self.rw = Rewriter(gp)
         self.rw.low, self.rw.high = 0, 0
         self.start, self.end, self.code, self.resumes = parse(text)
+        if start is not None:
+            self.start = start
         if more:
             code = {i.pc: i for i in self.code}
             for piece in more:
@@ -314,6 +338,8 @@ class Function:
         for s in delay:
             after = self.track(sp, s, slot)
         text = ' '.join(lines)
+        m = re.search(r'eeCheckpointDue\((\d+)u?\)', text)  # a loop that waits says by hand that each turn takes longer
+        block.tick = int(m.group(1)) if m else TICK_LOOP
         if kind in ('branch', 'likely'):
             m = re.search(r'const bool branch_taken_0x[0-9a-f]+ = \((.*?)\);(?: |$)', text)
             if not m:
@@ -581,6 +607,9 @@ class Function:
         if self.live_in[self.start]:
             w('    ' + self.load(self.live_in[self.start]))
         blocks = [self.blocks[pc] for pc in sorted(self.blocks)]
+        if blocks[0].pc != self.start:
+            self.blocks[self.start].label = True
+            w('    goto L%x;' % self.start)
         for n, b in enumerate(blocks):
             following = blocks[n + 1].pc if n + 1 < len(blocks) else None
             if b.label:
@@ -597,7 +626,7 @@ class Function:
 
     def back(self, w, b, target, dirty, indent):
         """A backward jump is a point where the scheduler may take over."""
-        w(indent + 'if (eeTick(runtime, ctx, %du)) [[unlikely]]' % TICK_LOOP)
+        w(indent + 'if (eeTick(runtime, ctx, %du)) [[unlikely]]' % b.tick)
         w(indent + '{')
         if dirty:
             w(indent + '    ' + self.store(dirty))
@@ -780,12 +809,12 @@ def complete(start, code):
     return True
 
 
-def whole(name, read, gp, following):
+def whole(name, read, gp, following, pc=None):
     """The function that begins with the file `name`. One that is only called through a pointer may be unknown to the recompiler,
     which then has a file, entry_*, for each of its blocks: they are put together until every jump lands inside."""
     text = read(name)
     if not name.startswith('entry_'):
-        return Function(name, text, gp)
+        return Function(name, text, gp, (), pc if pc is not None and pc != int(name.rsplit('_0x', 1)[1], 16) else None)
     start, end, code, _ = parse(text)
     code = {i.pc: i for i in code}
     more = []
@@ -807,7 +836,7 @@ PURE = {'memchr', 'memclr', 'memcmp', 'memcpy', 'memmove', 'memset', 'sprintf', 
 def repeatable(text):
     """Whether doing it again from the same memory and registers is the same as doing it once: nothing of the host remembers it."""
     calls = {name for _, name in re.findall(r'\b(ps2_stubs|ps2_syscalls)::(\w+)', text)}
-    return calls <= PURE and 'ps2_host::' not in text and 'handleSyscall' not in text
+    return calls <= PURE and not re.search(r'ps2_host::(?!(factor|share|blend|move|turns|chance|between|whole)For\b)', text) and 'handleSyscall' not in text  # those only work out a number
 
 
 # What a process of the pool knows: see `understand`.
@@ -828,7 +857,7 @@ def understand(pc):
     if pc not in WORK['names']:
         return pc, None, 'no generated code', False
     try:
-        return pc, whole(WORK['names'][pc], read_file, WORK['gp'], WORK['names']), None, None
+        return pc, whole(WORK['names'][pc], read_file, WORK['gp'], WORK['names'], pc), None, None
     except Unsupported as e:
         return pc, None, str(e), repeatable(read_file(WORK['names'][pc]))
 
@@ -852,13 +881,20 @@ def edges(name):
     return int(m.group(1), 16), False
 
 
-def translate(runner, addresses, gp, unknown=False, jobs=1):
+def translate(runner, addresses, gp, unknown=False, jobs=1, table=None):
     """{address: Function}, the reasons why some could not be done, and which of those are `repeatable`."""
     names = {}
     for e in os.scandir(runner):
         m = re.match(r'(.*)_0x([0-9a-f]+)\.cpp$', e.name)
         if m and not (int(m.group(2), 16) in names and e.name.startswith('entry_')):
             names[int(m.group(2), 16)] = e.name[:-4]
+    if table:
+        # A function that the recompiler knows of twice: a file that hands it over to the host, and its code inside of the function before.
+        # What the game runs is what the table of functions says.
+        inside = {int(pc, 16): name for name, pc in re.findall(r'^\s*g_ps2RecompiledFunctionTable\[\d+\] = (\w+); // 0x([0-9a-f]+)', open(table, encoding='utf-8').read(), re.M)}
+        for pc in addresses:
+            if pc in names and pc in inside and inside[pc] != names[pc] and os.path.getsize(os.path.join(runner, names[pc] + '.cpp')) < 1500:
+                names[pc] = inside[pc]
     begin_work(runner, names, gp)
     pool = multiprocessing.Pool(jobs, begin_work, (runner, names, gp)) if jobs > 1 and len(addresses) > 500 else None
 
@@ -930,6 +966,7 @@ def main():
     a.add_argument('--files', type=int, default=4)
     a.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2), help='processes that read the functions')
     a.add_argument('--unknown', action='store_true', help='also the functions that the recompiler did not recognize as such')
+    a.add_argument('--table', help='the register_functions.cpp of the recompiler, for functions whose code is inside of another')
     a.add_argument('--bench', action='store_true', help='calls between twins go through pointers, so that they can be turned on one by one')
     a = a.parse_args()
     addresses = []
@@ -937,7 +974,7 @@ def main():
         m = re.match(r'([0-9a-fA-F]+)\b', line)
         if m and int(m.group(1), 16) not in addresses:
             addresses.append(int(m.group(1), 16))
-    done, failed, plain = translate(a.runner, addresses, a.gp, a.unknown, a.jobs)
+    done, failed, plain = translate(a.runner, addresses, a.gp, a.unknown, a.jobs, a.table)
     for pc, why in sorted(failed.items()):
         print('  %06x left as it is: %s' % (pc, why))
     code = {pc: f.emit(done) for pc, f in done.items()}

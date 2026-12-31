@@ -1,8 +1,14 @@
 #ifndef PS2_HOST_SCREEN_H
 #define PS2_HOST_SCREEN_H
 
+#include "ps2_button_textures.h"
+#include "ps2_draw_distance.h"
+#include "ps2_screen_awake.h"
 #include "ps2_gl_times.h"
+#include "ps2_key_pictures.h"
 #include "ps2_motion.h"
+#include "ps2_monitor_pace.h"
+#include "ps2_picture_pacer.h"
 #include "ps2_host_backend.h"
 #include "runtime/gs/gs_gpu_renderer.h"
 #include "runtime/ps2_frame_rate.h"
@@ -11,6 +17,8 @@
 #include "runtime/ps2_host_texts.h"
 #include "runtime/ps2_key_bindings.h"
 #include "runtime/ps2_keyboard_mouse.h"
+#include "runtime/ps2_pause_rows.h"
+#include "runtime/ps2_subtitles.h"
 
 #include <algorithm>
 #include <chrono>
@@ -20,6 +28,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,13 +55,14 @@ uniform float averaged;  // pixels of the texture that go into one, for supersam
 uniform float gamma;
 out vec4 finalColor;
 
-// The colour of a pixel of the console, and whether the whole of its square has it.
+// The colour of a pixel of the console, and whether the whole of its square has it: the very same, because what is drawn in three
+// dimensions is alike from one point to the next, above all where it is dark, and has no letters to rebuild.
 bool consolePixel(ivec2 at, vec2 size, out vec3 colour)
 {
     vec2 corner = vec2(clamp(at, ivec2(0), ivec2(grid) - 1)) * size;
     colour = texelFetch(texture0, ivec2(corner), 0).rgb;
     vec3 off = abs(colour - texelFetch(texture0, ivec2(corner + size - 1.0), 0).rgb);
-    return max(off.r, max(off.g, off.b)) < 0.012;
+    return max(off.r, max(off.g, off.b)) < 0.0045;
 }
 
 // Menus and texts are drawn dot by dot at the console's resolution, which in a larger picture gives squares of one colour.
@@ -324,15 +335,20 @@ void main()
                 language /= kLanguageCodes[static_cast<size_t>(m_language)];
             std::vector<std::filesystem::path> found;
             std::error_code error;
-            // Some corrections depend on how many pictures there are per second: those are in a folder with that number.
+            // Some corrections depend on how many pictures there are per second: those are in a folder with that number. And the modules
+            // that use memory that only this IOP has are in "modules": apart, because a version without it could not run them.
             std::filesystem::path fixes = given("PS2X_DISC_FIXES");
+            const std::filesystem::path modules = fixes.empty() ? fixes : fixes / "modules";
             if (const std::filesystem::path forPace = fixes / std::to_string(m_now.pictures); !fixes.empty() && std::filesystem::is_directory(forPace, error))
                 fixes = forPace;
-            for (const std::filesystem::path &folder : {language, fixes})
+            for (const std::filesystem::path &folder : {language, modules, fixes})
             {
                 if (!folder.empty() && std::filesystem::is_directory(folder, error))
                     found.push_back(std::filesystem::absolute(folder, error));
             }
+            const bool ours = !language.empty() && std::filesystem::is_directory(language, error);
+            textsTranslated.store(ours, std::memory_order_relaxed);
+            pauseExitName.store(translated("QUIT", ours ? m_language : Language::English), std::memory_order_relaxed);
             return found;
         }
 
@@ -346,15 +362,28 @@ void main()
             m_gammaAt = GetShaderLocation(m_shader, "gamma");
             m_title = systemFont("georgiab.ttf");
             m_text = systemFont("segoeui.ttf");
+            m_bold = systemFont("segoeuib.ttf");
             applyWindow();
             applyRest();
+            if (!m_unseen)
+                show();
         }
+
+        // What is seen of the window.
+        int width() const { return GetScreenWidth(); }
+        int height() const { return std::min(GetScreenHeight(), m_rowsSeen); }
+
+        // Whether the player has chosen to close the game.
+        bool closes() const { return m_menu.closes(); }
 
         // The renderer that the resolution belongs to, or nullptr before it goes away.
         void attach(ps2gs::GpuRenderer *renderer)
         {
             m_renderer = renderer;
+            if (renderer != nullptr)
+                renderer->setSharpArt(m_now.cleanMenus != 0);
             m_samplesSet = samples();
+            m_nativeSet = {};
         }
 
         // Once per frame of the window: its keys, and with them those of the game. `paused`: the game shows its pause menu;
@@ -373,7 +402,17 @@ void main()
             }
             else
             {
-                m_menu.step(readMenuInput(paused), m_now);
+                const PauseWish wish = pauseWish.exchange(PauseWish::None, std::memory_order_relaxed);
+                if (wish == PauseWish::SaveInMission)
+                {
+                    m_told = "The game cannot be saved during a mission.";
+                    m_noteUntil = GetTime() + 3.0;
+                }
+                // The key only in the pause: nobody is asked, and it is next to the one of the full screen.
+                if (wish == PauseWish::Exit || ((paused || m_menu.isOpen()) && IsKeyPressed(KEY_F12) && !m_keys.uses(KEY_F12)))
+                    m_menu.close();
+                else
+                    m_menu.step(readMenuInput(paused), m_now);
                 if (m_menu.takeKeys())
                     m_page.open();
                 readKeys();
@@ -400,6 +439,14 @@ void main()
                 std::fprintf(stderr, "[gs] %d samples per pixel\n", m_samplesSet);
             }
             pollKeyboardMouse(m_keys);
+            dressButtons();
+        }
+
+        // Refreshes for each picture; 0 when they do not go into each other.
+        int refreshesForEach() const
+        {
+            static const bool s_newest = std::getenv("PS2X_PICTURE_LINE") != nullptr && std::getenv("PS2X_PICTURE_LINE")[0] == '0'; // to compare
+            return s_newest ? 0 : ps2_host::refreshesForEach(m_turnsMeasured > 0.0 ? m_turnsMeasured : m_refreshes, refreshRate.load(std::memory_order_relaxed));
         }
 
         // Everything the window shows, on a surface of this size.
@@ -409,6 +456,8 @@ void main()
         {
             const float tall = std::min(height, width / aspect), wide = tall * aspect;
             const Rectangle to{(width - wide) * 0.5f, (height - tall) * 0.5f, wide, tall};
+            if (!m_shooting)
+                chooseNative(static_cast<int>(wide + 0.5f), static_cast<int>(tall + 0.5f));
             // Each picture is put together once, however often the window shows it. (A shot is taken from what was made for the window.)
             const int across = static_cast<int>(width), down = static_cast<int>(height);
             if (!m_shooting && (number != m_treated || across != m_ready.texture.width || down != m_ready.texture.height))
@@ -472,15 +521,26 @@ void main()
             m_times.tell(GetTime());
         }
 
+        // Tells the renderer to draw at the size that the picture has in the window, if that is the way.
+        void chooseNative(int wide, int tall)
+        {
+            const std::array<int, 3> wanted = m_now.native != 0 ? std::array<int, 3>{wide, tall, nativeSamplesFor(m_now)} : std::array<int, 3>{};
+            if (m_renderer == nullptr || wanted == m_nativeSet || (m_now.native != 0 && (wide < 64 || tall < 64)))
+                return;
+            m_nativeSet = wanted;
+            m_renderer->setNative(static_cast<uint32_t>(wanted[0]), static_cast<uint32_t>(wanted[1]), static_cast<uint32_t>(wanted[2]));
+        }
+
         void drawPicture(const Texture2D &picture, const Rectangle &from, const Rectangle &to)
         {
             const bool shaded = IsShaderValid(m_shader);
             if (shaded)
             {
                 // The console has no picture as wide as 1000: a wider one has two or four pixels for each of its own.
-                const float scale = picture.width >= 2000 ? 4.0f : picture.width >= 1000 ? 2.0f : 1.0f;
+                const bool native = m_renderer != nullptr && m_renderer->drawsNatively();
+                const float scale = native ? 1.0f : picture.width >= 2000 ? 4.0f : picture.width >= 1000 ? 2.0f : 1.0f;
                 // With eight samples half of the pixels were guessed from their neighbours: the average has to reach further.
-                const float averaged = std::max(averagedPixels(m_now, scale), m_samplesSet == 8 ? 1.4f : 1.0f);
+                const float averaged = std::max(averagedPixels(m_now, scale), !native && m_samplesSet == 8 ? 1.4f : 1.0f);
                 const bool clean = m_now.cleanMenus != 0 && scale > 1.0f;
                 const float grid[2] = {clean ? static_cast<float>(picture.width) / scale : 0.0f, clean ? static_cast<float>(picture.height) / scale : 0.0f};
                 const float gamma = 100.0f / static_cast<float>(m_now.brightness);
@@ -497,20 +557,39 @@ void main()
 
         // Once for each turn of the window: how long, in seconds, it took to get the picture, to draw, and to hand the result over and wait
         // for the next refresh. With PS2X_GFX_STATS, a [shown] line every five seconds.
-        void turned(double taking, double drawing, double swapping)
+        // `age`: how long after having been drawn the picture was on the screen, if it is known.
+        void turned(double taking, double drawing, double swapping, double age)
         {
             static const bool s_stats = std::getenv("PS2X_GFX_STATS") != nullptr;
+            m_awake.keep(IsWindowFocused() && !IsWindowHidden());
             ++m_shown.turns;
+            m_shown.away += IsWindowFocused() ? 0u : 1u;
             m_shown.taking += taking;
             m_shown.drawing += drawing;
             m_shown.swapping += swapping;
+            if (age >= 0.0)
+            {
+                m_shown.age += age;
+                ++m_shown.aged;
+            }
             const double now = GetTime(), seconds = now - m_shown.told;
+            // What the monitor is said to do is not always what the window gets.
+            ++m_turnsCounted;
+            if (now - m_countedFrom >= 1.0)
+            {
+                if (now - m_countedFrom < 1.2) // nothing held it up
+                    m_turnsMeasured = m_turnsCounted / (now - m_countedFrom);
+                m_turnsCounted = 0;
+                m_countedFrom = now;
+            }
             if (seconds < 5.0)
                 return;
             if (s_stats)
-                std::fprintf(stderr, "[shown] each second: %.0f turns, %.1f new pictures, %.1f never shown; the longest one, %.0f ms; ms taking %.0f, drawing %.0f, handing over %.0f\n",
+                std::fprintf(stderr, "[shown] each second: %.0f turns, %.1f new pictures, %.1f never shown; the longest one, %.0f ms; ms taking %.0f, drawing %.0f, handing over %.0f; %.0f%% behind another window; "
+                                     "%.1f ms from drawn to seen\n",
                              m_shown.turns / seconds, m_shown.pictures / seconds, m_shown.lost / seconds, m_shown.longest * 1000.0, m_shown.taking * 1000.0 / seconds,
-                             m_shown.drawing * 1000.0 / seconds, m_shown.swapping * 1000.0 / seconds);
+                             m_shown.drawing * 1000.0 / seconds, m_shown.swapping * 1000.0 / seconds, m_shown.away * 100.0 / m_shown.turns,
+                             m_shown.aged != 0u ? m_shown.age * 1000.0 / m_shown.aged : 0.0);
             m_shown = Shown{.told = now, .last = m_shown.last};
         }
 
@@ -615,7 +694,7 @@ void main()
             return {unit, {(width - 1120.0f * unit) * 0.5f, (height - tall * unit) * 0.5f, 1120.0f * unit, tall * unit}, rows, apart, step};
         }
 
-        static Layout menuLayout(float width, float height) { return layoutFor(width, height, SettingsMenu::kRows, SettingsMenu::kKeys, 47.0f, 98.0f); }
+        static Layout menuLayout(float width, float height) { return layoutFor(width, height, SettingsMenu::kRows, SettingsMenu::kKeys, 41.0f, 98.0f); }
         static Layout keysLayout(float width, float height) { return layoutFor(width, height, KeysPage::kRows, KeysPage::kUsual, 35.0f, 58.0f); }
 
         // A font of Windows with the letters of western Europe, or raylib's when it is not there.
@@ -655,8 +734,10 @@ void main()
                     use(std::atof(text));
             };
             number("PS2X_GS_SSAA", [this](double v) { m_now.samples = v >= 16.0 ? 16 : v >= 8.0 ? 8 : v >= 4.0 ? 4 : v >= 2.0 ? 2 : 1; });
+            number("PS2X_GS_NATIVE", [this](double v) { m_now.native = v != 0.0; });
             number("PS2X_FPS", [this](double v) { m_now.pictures = std::clamp(static_cast<int>(v), 30, 240); });
             number("PS2X_MOTION_BLUR", [this](double v) { m_now.motionBlur = std::clamp(static_cast<int>(v), 0, 3); });
+            number("PS2X_DRAW_DISTANCE", [this](double v) { m_now.drawDistance = v <= 0.0 ? 0 : std::clamp(static_cast<int>(v), 100, 400); });
             number("PS2X_FAR_BLUR", [this](double v) { m_now.farBlur = v != 0.0; });
             number("PS2X_ANTIALIAS", [this](double v) { m_now.antialias = std::clamp(static_cast<int>(v), 0, static_cast<int>(kSupersampling)); });
             number("PS2X_LANGUAGE", [this](double v) { m_now.language = std::clamp(static_cast<int>(v), 0, static_cast<int>(kLanguages)); });
@@ -718,7 +799,8 @@ void main()
             m_rates = ps2perf::frameRate().sample(elapsed);
             const double waited = m_renderer != nullptr ? m_renderer->secondsWaitingForGpu() : 0.0;
             const double worked = m_renderer != nullptr ? m_renderer->secondsOfGpu() : 0.0;
-            if (m_renderer != nullptr && m_auto.step(elapsed, m_rates.picturesPerSecond, static_cast<double>(m_now.pictures), (waited - m_waited) / elapsed, (worked - m_worked) / elapsed) &&
+            const bool native = m_renderer != nullptr && m_renderer->drawsNatively(); // there the size is that of the window
+            if (m_renderer != nullptr && !native && m_auto.step(elapsed, m_rates.picturesPerSecond, static_cast<double>(m_now.pictures), (waited - m_waited) / elapsed, (worked - m_worked) / elapsed) &&
                 m_now.samples == m_saved.samples)
             {
                 m_saved.samplesKept = m_auto.samples();
@@ -732,27 +814,57 @@ void main()
         // others. The limit is for a driver that does not wait for them.
         void applyPace()
         {
-            if (!IsWindowHidden())
+            // PS2X_WINDOW_AWAY=1: a hidden window with the refreshes of the monitor.
+            static const bool s_away = m_unseen && std::getenv("PS2X_WINDOW_AWAY") != nullptr &&
+                                       placeInCorner(GetWindowHandle(), GetScreenWidth(), GetScreenHeight(), GetMonitorWidth(0), GetMonitorHeight(0));
+            if (!m_unseen || s_away)
                 SetWindowState(FLAG_VSYNC_HINT);
             const char *const refreshes = std::getenv("PS2X_WINDOW_HZ"); // for a hidden window, which has no monitor
-            SetTargetFPS(IsWindowHidden() ? std::max(refreshes != nullptr ? std::atoi(refreshes) : 60, m_now.pictures) : std::max(60, GetMonitorRefreshRate(GetCurrentMonitor())) + 20);
+            const bool ownPace = m_unseen && !s_away;
+            m_refreshes = ownPace ? std::max(refreshes != nullptr ? std::atoi(refreshes) : 60, m_now.pictures) : std::max(60, GetMonitorRefreshRate(GetCurrentMonitor()));
+            SetTargetFPS(ownPace ? m_refreshes : m_refreshes + 20);
+        }
+
+        // The window is made hidden and comes out in its place, black, instead of being seen on its way there.
+        static void show()
+        {
+            const auto black = []
+            {
+                BeginDrawing();
+                ClearBackground(BLACK);
+                EndDrawing();
+            };
+            black();
+            ClearWindowState(FLAG_WINDOW_HIDDEN);
+            black();
         }
 
         void applyWindow()
         {
             applyPace();
-            if (IsWindowHidden())
+            if (m_unseen)
+            {
+                int across = 0, down = 0; // PS2X_WINDOW_SIZE="2560x1440": that of a hidden window
+                if (const char *const size = std::getenv("PS2X_WINDOW_SIZE"); size != nullptr && std::sscanf(size, "%dx%d", &across, &down) == 2 && across >= 320 && down >= 240)
+                    SetWindowSize(across, down);
                 return;
-            if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) != (m_now.fullscreen != 0))
+            }
+            const bool whole = m_now.fullscreen != kInWindow;
+            if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) != whole)
             {
                 ToggleBorderlessWindowed();
                 ClearWindowState(FLAG_WINDOW_TOPMOST); // raylib keeps it over every other window otherwise
             }
-            if (m_now.fullscreen != 0)
-                return;
             const int monitor = GetCurrentMonitor();
             const Vector2 corner = GetMonitorPosition(monitor);
             const int across = GetMonitorWidth(monitor), down = GetMonitorHeight(monitor);
+            m_rowsSeen = whole ? down : std::numeric_limits<int>::max();
+            if (whole)
+            {
+                m_wholeScreen = m_now.fullscreen;
+                SetWindowSize(across, rowsOfWindow(m_now.fullscreen, down));
+                return;
+            }
             const int height = std::min({m_now.windowHeight, down, across * 9 / 16}), width = height * 16 / 9;
             SetWindowSize(width, height);
             SetWindowPosition(static_cast<int>(corner.x) + (across - width) / 2, static_cast<int>(corner.y) + std::max((down - height) / 2, 30));
@@ -760,10 +872,20 @@ void main()
 
         void applyRest()
         {
+            if (m_unseen)
+            {
+                if (m_now.pictures > 60 && std::getenv("PS2X_GFX_STATS") != nullptr)
+                    std::fprintf(stderr, "[monitor] another rate for %d pictures a second: %s\n", m_now.pictures, m_monitor.match(GetWindowHandle(), m_now.pictures, true) ? "yes" : "not needed, or there is none");
+            }
+            else if (m_monitor.match(GetWindowHandle(), picturesForMonitor(m_now)))
+                applyPace();
             vblanksPerPicture.store(m_now.pictures == 30 ? 2 : 1, std::memory_order_relaxed);
             refreshWanted.store(static_cast<uint32_t>(std::max(m_now.pictures, 60)), std::memory_order_relaxed);
             eeSpeedWanted.store(m_eeSpeed, std::memory_order_relaxed);
             farBlur.store(m_now.farBlur != 0, std::memory_order_relaxed);
+            if (m_renderer != nullptr)
+                m_renderer->setSharpArt(m_now.cleanMenus != 0);
+            drawDistance.store(m_now.drawDistance, std::memory_order_relaxed);
             if (const int most = m_now.samples == 0 ? m_mostOnItsOwn : std::max(samplesFor(m_now, 0), AutoSamples::kSmall); most != m_most)
             {
                 // What kept up the last time is for when the game opens; a new choice begins at the top.
@@ -798,9 +920,13 @@ void main()
             next(KEY_F5, &Settings::antialias);
             next(KEY_F6, &Settings::farBlur);
             next(KEY_F7, &Settings::motionBlur);
-            next(KEY_F11, &Settings::fullscreen);
             if (IsKeyPressed(KEY_F4))
                 m_help = !m_help;
+            if (IsKeyPressed(KEY_F11))
+            {
+                m_now.fullscreen = displayAfterF11(m_now.fullscreen, m_wholeScreen);
+                tell(&Settings::fullscreen);
+            }
             if (IsKeyPressed(KEY_F9))
             {
                 const int volume = m_now.volume;
@@ -813,17 +939,23 @@ void main()
             if (faster != 0 && !m_menu.isOpen())
             {
                 m_now.mouseSpeed = std::clamp(m_now.mouseSpeed + 10 * faster, 20, 400);
-                for (const SettingRow &row : kSettingRows)
-                {
-                    if (row.field == &Settings::mouseSpeed)
-                        note(row);
-                }
+                tell(&Settings::mouseSpeed);
+            }
+        }
+
+        void tell(int Settings::*field)
+        {
+            for (const SettingRow &row : kSettingRows)
+            {
+                if (row.field == field)
+                    note(row);
             }
         }
 
         void note(const SettingRow &row)
         {
             m_note = &row;
+            m_told = nullptr;
             m_noteUntil = GetTime() + 2.0;
         }
 
@@ -833,7 +965,7 @@ void main()
             return m_nextLine < m_script.size() && reached(m_script[m_nextLine].first) ? m_script[m_nextLine++].second : std::string();
         }
 
-        static bool pad(int button) { return IsGamepadAvailable(0) && IsGamepadButtonPressed(0, button); }
+        static bool pad(int button) { return !IsWindowHidden() && IsGamepadAvailable(0) && IsGamepadButtonPressed(0, button); }
         static bool key(int one, int other) { return IsKeyPressed(one) || IsKeyPressedRepeat(one) || IsKeyPressed(other) || IsKeyPressedRepeat(other); }
 
         MenuInput readMenuInput(bool paused)
@@ -858,7 +990,7 @@ void main()
             input.accept = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_SPACE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
             input.back = IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || pad(GAMEPAD_BUTTON_MIDDLE_RIGHT);
 
-            const Layout layout = menuLayout(static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
+            const Layout layout = menuLayout(static_cast<float>(width()), static_cast<float>(height()));
             const Vector2 pointer = GetMousePosition(), motion = GetMouseDelta();
             const int row = layout.rowAt(pointer);
             const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
@@ -914,7 +1046,7 @@ void main()
             input.back = IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || pad(GAMEPAD_BUTTON_MIDDLE_RIGHT);
             input.clear = IsKeyPressed(KEY_DELETE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
 
-            const Layout layout = keysLayout(static_cast<float>(GetScreenWidth()), static_cast<float>(GetScreenHeight()));
+            const Layout layout = keysLayout(static_cast<float>(width()), static_cast<float>(height()));
             const Vector2 pointer = GetMousePosition(), motion = GetMouseDelta();
             const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
             if (wheel != 0.0f)
@@ -951,6 +1083,90 @@ void main()
             }
 #endif
             return code > 0x20 && code < 0x7F ? std::string(1u, static_cast<char>(code)) : "#" + std::to_string(code);
+        }
+
+        // As the keys themselves have it written, where there is little room.
+        std::string shortNameOf(int code) const
+        {
+            switch (code)
+            {
+            case ' ': return KeyPainter::kSpaceBar;
+            case key_code::kEscape: return "Esc";
+            case key_code::kEnter:
+            case key_code::kKeypadEnter: return "Enter";
+            case key_code::kLeftShift:
+            case 344: return "Shift";
+            case key_code::kLeftControl:
+            case 345: return "Ctrl";
+            case 342: return "Alt";
+            case 346: return "AltGr";
+            default: return code > key_code::kMouse + 2 && code < key_code::kWheelUp ? "M" + std::to_string(code - key_code::kMouse + 1) : nameOf(code);
+            }
+        }
+
+        Cover coverOf(const std::string &text, int height) const
+        {
+            const Image image = ImageTextEx(m_bold, text.c_str(), static_cast<float>(height), 0.0f, WHITE);
+            Color *const points = LoadImageColors(image);
+            Cover cover{image.width, image.height, {}};
+            cover.points.reserve(static_cast<size_t>(image.width) * static_cast<size_t>(image.height));
+            for (int i = 0; i < image.width * image.height; ++i)
+                cover.points.push_back(points[i].a);
+            UnloadImageColors(points);
+            UnloadImage(image);
+            return cover;
+        }
+
+        // What to press for a button of the console. False when nothing does what it does.
+        bool paintButton(KeyPainter &painter, int button) const
+        {
+            const auto codeOf = [this](PadAction action) { return m_keys.of(action)[0] != key_code::kNone ? m_keys.of(action)[0] : m_keys.of(action)[1]; };
+            if (button == kRightStick)
+            {
+                painter.mouse(5);
+                return true;
+            }
+            if (button == kLeftStick)
+            {
+                painter.key(0.335f, 0.12f, 0.665f, 0.48f, shortNameOf(codeOf(PadAction::Forward)));
+                painter.key(0.0f, 0.5f, 0.33f, 0.86f, shortNameOf(codeOf(PadAction::Leftward)));
+                painter.key(0.335f, 0.5f, 0.665f, 0.86f, shortNameOf(codeOf(PadAction::Backward)));
+                painter.key(0.67f, 0.5f, 1.0f, 0.86f, shortNameOf(codeOf(PadAction::Rightward)));
+                return true;
+            }
+            const int code = codeOf(static_cast<PadAction>(button));
+            if (code == key_code::kNone)
+                return false;
+            if (code == key_code::kWheelUp || code == key_code::kWheelDown)
+                painter.mouse(code == key_code::kWheelUp ? 3 : 4);
+            else if (code >= key_code::kMouse && code <= key_code::kMouse + 2)
+                painter.mouse(code - key_code::kMouse);
+            else
+                painter.key(0.02f, 0.02f, 0.98f, 0.98f, shortNameOf(code));
+            return true;
+        }
+
+        // The buttons that the game draws become the keys that do the same, or go back to those of the console, when something changes that.
+        void dressButtons()
+        {
+            const bool keys = m_now.buttonPictures == 1 || (m_now.buttonPictures == 0 && !playsWithPad.load(std::memory_order_relaxed));
+            const bool same = m_keyPictures.has_value() && m_paintedKeys == m_keys && m_paintedLanguage == m_language;
+            if (m_renderer == nullptr || (m_dressed == keys && (same || !keys)))
+                return;
+            if (keys && !same)
+            {
+                m_keyPictures.emplace();
+                for (const ButtonTexture &texture : kButtonTextures)
+                {
+                    KeyPainter painter(128, [this](const std::string &text, int height) { return coverOf(text, height); });
+                    if (paintButton(painter, texture.button))
+                        m_keyPictures->emplace(texture.holds, painter.within(texture.columns, texture.rows, texture.left, texture.top, texture.right, texture.bottom));
+                }
+                m_paintedKeys = m_keys;
+                m_paintedLanguage = m_language;
+            }
+            m_dressed = keys;
+            m_renderer->setTexturePictures(keys ? *m_keyPictures : ps2gs::TexturePictures{});
         }
 
         static void write(const Font &font, const std::string &text, float x, float y, float size, Color colour)
@@ -997,7 +1213,8 @@ void main()
                 const Rectangle label{at.x + 18.0f * u, at.y, (kValueAt - 30.0f) * u, at.height};
                 if (i >= SettingsMenu::kKeys)
                 {
-                    writeIn(m_text, say(i == SettingsMenu::kKeys ? "Keyboard and mouse..." : i == SettingsMenu::kRecommended ? "Recommended values" : "Return to the game"),
+                    writeIn(m_text, say(i == SettingsMenu::kKeys ? "Keyboard and mouse..." : i == SettingsMenu::kRecommended ? "Recommended values"
+                                        : i == SettingsMenu::kReturn ? "Return to the game" : "Close the game"),
                             label, 34.0f * u, chosen ? kPaper : kInk);
                     continue;
                 }
@@ -1025,7 +1242,8 @@ void main()
             const char *help = chosen < SettingsMenu::kKeys            ? settingHelp(kSettingRows[static_cast<size_t>(chosen)], m_now)
                                : chosen == SettingsMenu::kKeys        ? "Which key does what: every one can be changed."
                                : chosen == SettingsMenu::kRecommended ? "What works best on this computer."
-                                                                      : "The changes are already saved.";
+                               : chosen == SettingsMenu::kReturn      ? "The changes are already saved."
+                                                                      : "Back to Windows at once: what you have not saved is lost.";
             const Rectangle foot{panel.x + 46.0f * u, layout.below(), panel.width - 92.0f * u, 32.0f * u};
             writeIn(m_text, say(help), foot, 28.0f * u, kGold);
             writeIn(m_text, say("↑ ↓ choose     ← → change     mouse: click and wheel     Esc back"), Rectangle{foot.x, foot.y + 44.0f * u, foot.width, foot.height}, 26.0f * u, kDim);
@@ -1068,22 +1286,32 @@ void main()
                     Rectangle{panel.x + 46.0f * u, layout.below(), panel.width - 92.0f * u, 30.0f * u}, 26.0f * u, m_page.isWaiting() ? kGold : kDim);
         }
 
-        // Over the pause menu of the game, what opens this one.
+        // Over the pause menu of the game, what opens this one; and what closes the game, unless its own menu has that.
         void drawHint(float width, float height) const
         {
             const float u = std::min(height / 1080.0f, width / 1240.0f), size = 30.0f * u;
-            const std::string text = say("Tab:  picture, mouse and sound settings");
-            const float wide = widthOf(m_title, text, size);
-            const Rectangle at{(width - wide) * 0.5f - 24.0f * u, height - 58.0f * u, wide + 48.0f * u, 46.0f * u};
-            DrawRectangleRounded(at, 0.5f, 8, Fade(kPaper, 0.85f));
-            write(m_title, text, at.x + 24.0f * u, at.y + 8.0f * u, size, kGold);
+            std::vector<std::string> texts = {say("Tab:  picture, mouse and sound settings")};
+            if (!pauseRowsOurs.load(std::memory_order_relaxed))
+                texts.push_back(say("F12:  close the game"));
+            const float apart = 18.0f * u;
+            float wide = -apart;
+            for (const std::string &text : texts)
+                wide += widthOf(m_title, text, size) + 48.0f * u + apart;
+            float left = (width - wide) * 0.5f;
+            for (const std::string &text : texts)
+            {
+                const Rectangle at{left, height - 58.0f * u, widthOf(m_title, text, size) + 48.0f * u, 46.0f * u};
+                DrawRectangleRounded(at, 0.5f, 8, Fade(kPaper, 0.85f));
+                write(m_title, text, at.x + 24.0f * u, at.y + 8.0f * u, size, kGold);
+                left += at.width + apart;
+            }
         }
 
-        // What a key has just changed.
+        // What a key has just changed, or something else to tell.
         void drawNote(float width, float height) const
         {
             const float u = std::min(height / 1080.0f, width / 1240.0f), size = 32.0f * u;
-            const std::string text = std::string(say(m_note->label)) + ":  " + say(settingText(*m_note, m_now).c_str());
+            const std::string text = m_told != nullptr ? std::string(say(m_told)) : std::string(say(m_note->label)) + ":  " + say(settingText(*m_note, m_now).c_str());
             const float wide = widthOf(m_text, text, size);
             const Rectangle at{(width - wide) * 0.5f - 24.0f * u, 64.0f * u, wide + 48.0f * u, 50.0f * u};
             DrawRectangleRounded(at, 0.5f, 8, Fade(kPaper, 0.85f));
@@ -1095,6 +1323,8 @@ void main()
         // The resolution that the renderer works at now, which may be less than the one that was asked for.
         const char *resolution() const
         {
+            if (m_renderer != nullptr && m_renderer->drawsNatively())
+                return TextFormat("%d x %d", m_nativeSet[0], m_nativeSet[1]);
             for (const SettingRow &row : kSettingRows)
             {
                 for (const SettingChoice &choice : row.choices)
@@ -1137,7 +1367,7 @@ void main()
                     lines.push_back({keys, row.label});
             }
             for (const Line &line : {Line{"F10", "settings"}, Line{"F2", "frame counter"}, Line{"F3", "pictures per second"}, Line{"F5", "next antialiasing"},
-                                     Line{"F6", "distance blur"}, Line{"F7", "motion blur"}, Line{"F9", "sound"}, Line{"F11", "full screen or window"}, Line{"+  -", "mouse speed"}})
+                                     Line{"F6", "distance blur"}, Line{"F7", "motion blur"}, Line{"F9", "sound"}, Line{"F11", "full screen or window"}, Line{"F12", "close the game"}, Line{"+  -", "mouse speed"}})
                 lines.push_back(line);
             const float u = std::min(height / 1080.0f, width / 1240.0f), size = 25.0f * u, step = 31.0f * u, top = 56.0f * u;
             DrawRectangleRec(Rectangle{8.0f * u, top, 820.0f * u, static_cast<float>(lines.size()) * step + 62.0f * u}, Fade(BLACK, 0.8f));
@@ -1155,6 +1385,9 @@ void main()
         static constexpr float kFirstRow = 90.0f; // of a panel, and where the values begin in the rows of the settings
         static constexpr float kValueAt = 560.0f;
 
+        const bool m_unseen = std::getenv("PS2X_HIDDEN_WINDOW") != nullptr; // the window never comes out
+        int m_rowsSeen = std::numeric_limits<int>::max();                   // of the window; see rowsOfWindow
+        int m_wholeScreen = kBorderless;                                    // the last kind that took the whole screen
         Settings m_now, m_saved; // in use, and in the file
         std::string m_file;
         SettingsMenu m_menu;
@@ -1163,10 +1396,17 @@ void main()
         Language m_ofWindows = Language::English, m_language = Language::English;
         AutoSamples m_auto;
         int m_mostOnItsOwn = AutoSamples::kBig, m_most = 0;
+        MonitorPace m_monitor;
+        ScreenAwake m_awake;
+        int m_refreshes = 60; // of the window, a second, and those that there have been
+        double m_turnsMeasured = 0.0, m_countedFrom = 0.0;
+        int m_turnsCounted = 0;
         int m_samplesSet = 0;  // those that the renderer was asked for last
+        std::array<int, 3> m_nativeSet{}; // width, height and samples of the native drawing that it was asked for
         double m_waited = 0.0; // for the graphics card, up to the last measure
         double m_worked = 0.0; // the graphics card
         const SettingRow *m_note = nullptr;
+        const char *m_told = nullptr;
         double m_noteUntil = -1.0;
         ps2gs::GpuRenderer *m_renderer = nullptr;
         bool m_help = false, m_shooting = false;
@@ -1180,8 +1420,8 @@ void main()
         // What gets to the window, between two [shown] lines.
         struct Shown
         {
-            double told = 0.0, last = 0.0, longest = 0.0, taking = 0.0, drawing = 0.0, swapping = 0.0;
-            uint32_t turns = 0u, pictures = 0u;
+            double told = 0.0, last = 0.0, longest = 0.0, taking = 0.0, drawing = 0.0, swapping = 0.0, age = 0.0;
+            uint32_t turns = 0u, pictures = 0u, away = 0u, aged = 0u;
             uint64_t lost = 0u;
 
             void arrived(double now, uint64_t since)
@@ -1196,7 +1436,11 @@ void main()
         int m_volumeBefore = 100;
         Shader m_shader{};
         int m_gridAt = -1, m_antialiasAt = -1, m_averagedAt = -1, m_gammaAt = -1;
-        Font m_title{}, m_text{};
+        Font m_title{}, m_text{}, m_bold{};
+        bool m_dressed = false; // the buttons that the game draws are keys
+        std::optional<ps2gs::TexturePictures> m_keyPictures; // for these keys, in this language
+        KeyBindings m_paintedKeys;
+        decltype(m_language) m_paintedLanguage{};
         std::chrono::steady_clock::time_point m_sampled = std::chrono::steady_clock::now();
         ps2perf::FrameRates m_rates;
         std::string m_shotPrefix;

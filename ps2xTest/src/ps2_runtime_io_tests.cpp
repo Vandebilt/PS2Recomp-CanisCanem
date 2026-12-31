@@ -853,6 +853,39 @@ void register_ps2_runtime_io_tests()
                      "sceCdRead on the EE side should still read the same file");
         });
 
+        tc.Run("the memory behind that of the IOP is only for whoever asks for it by its address", [](TestCase &t)
+        {
+            using ps2x::iop::detail::IopMemory;
+            IopMemory memory;
+            const uint32_t before = memory.maxFreeMemory();
+            t.Equals(memory.allocate(16u, 16u, IopMemory::HeapLimit), 0u, "the end of the memory of the console is not for anybody");
+            t.Equals(memory.allocate(IopMemory::ExtraSize + 16u, 16u, IopMemory::ExtraBase), 0u, "nor is there more than there is");
+            const uint32_t block = memory.allocate(0xCE000u, 16u, IopMemory::ExtraBase);
+            t.Equals(block, static_cast<uint32_t>(IopMemory::ExtraBase), "who asks for it there gets it");
+            t.Equals(memory.allocate(64u, 16u, IopMemory::ExtraBase + 0x1000u), 0u, "nobody else does");
+            t.Equals(memory.maxFreeMemory(), before, "what is left for the rest does not change");
+            t.Equals(memory.allocate(64u), static_cast<uint32_t>(IopMemory::HeapBase), "nor does where they get it from");
+            t.Equals(memory.allocate(before), 0u, "nor how much there is");
+
+            const uint32_t words[4] = {0x11112222u, 0x33334444u, 0x55556666u, 0x77778888u};
+            t.IsTrue(memory.writeRam(block + 0xC0000u, words, sizeof(words)) && memory.ownsRamRange(block + 0xC0000u, sizeof(words)), "the disc writes there");
+            t.Equals(memory.read32(0xA0000000u + block + 0xC0004u), words[1], "whoever reads it finds it, by any of its addresses");
+            memory.write8(block + 0xC0004u, 0x99u);
+            t.Equals(static_cast<uint32_t>(memory.read16(block + 0xC0004u)), 0x4499u, "whoever writes, writes");
+
+            // from there to the memory of the sounds, as libsd does it: where to, where from, how much, and go
+            memory.write16(0x1F9001A8u, 0u);
+            memory.write16(0x1F9001AAu, 0x5000u);
+            memory.write32(0x1F8010C0u, block + 0xC0000u);
+            memory.write32(0x1F8010C4u, (1u << 16u) | 4u);
+            memory.write32(0x1F8010C8u, 0x01000201u);
+            t.Equals(static_cast<uint32_t>(memory.spu2().ram()[0x5000u]), 0x2222u, "the sounds are read from there");
+            t.Equals(static_cast<uint32_t>(memory.spu2().ram()[0x5007u]), 0x7777u, "to the end");
+
+            t.IsTrue(memory.freeAllocation(block), "it is given back");
+            t.Equals(memory.allocate(64u, 16u, IopMemory::ExtraBase), static_cast<uint32_t>(IopMemory::ExtraBase), "and it can be asked for again");
+        });
+
         tc.Run("a file in a folder of replacements takes the place of that of the disc, and the first folder wins", [](TestCase &t)
         {
             TestContext test;

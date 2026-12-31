@@ -1,8 +1,12 @@
 #include "MiniTest.h"
+#include "ps2_log_writer.h"
 #include "ps2_read_ahead.h"
 
 #include <chrono>
+#include <cstdio>
 #include <fstream>
+#include <future>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -119,5 +123,74 @@ void register_ps2_read_ahead_tests()
             t.Equals(reader.read(99u, 0u, read, sizeof(read)), static_cast<size_t>(0u), "a number that was never given reads nothing");
             t.Equals(reader.open(file.path.string() + "_not_there", size), static_cast<uint64_t>(0u), "a file that is not there does not open");
         });
+    });
+
+    MiniTest::Case("PS2LogWriter", [](TestCase &tc)
+    {
+        tc.Run("whoever writes a line does not wait for the disc", [](TestCase &t)
+        {
+            std::promise<void> disc;
+            const std::shared_future<void> free = disc.get_future().share();
+            std::string written, expected;
+            ps2_host::LogWriter log([&](const char *text, size_t bytes)
+            {
+                free.wait();
+                written.append(text, bytes);
+            });
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 2000; ++i)
+            {
+                const std::string line = "line " + std::to_string(i) + "\n";
+                expected += line;
+                log.add(line.data(), line.size());
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            disc.set_value();
+            log.finish();
+            t.IsTrue(ms < 500.0, "two thousand lines should go in while the disc takes nothing");
+            t.IsTrue(written == expected, "and all of them should get there, in order, once it does");
+        });
+
+#if defined(_WIN32)
+        tc.Run("a stream that is a file goes through memory and ends up the same", [](TestCase &t)
+        {
+            const TemporaryFile file({});
+            std::FILE *stream = nullptr;
+            t.IsTrue(fopen_s(&stream, file.path.string().c_str(), "w") == 0 && stream != nullptr, "the file should open");
+            if (stream == nullptr)
+                return;
+            std::setvbuf(stream, nullptr, _IONBF, 0u); // as stderr
+            std::fprintf(stream, "before\n");
+            {
+                ps2_host::LogStream log(stream);
+                t.IsTrue(log.running(), "a file should have a thread of its own");
+                for (int i = 0; i < 300; ++i)
+                    std::fprintf(stream, "%d\n", i);
+                log.stop();
+                t.IsTrue(!log.running(), "and no longer once it is over");
+                std::fprintf(stream, "after\n");
+            }
+            std::fclose(stream);
+            std::string expected = "before\r\n";
+            for (int i = 0; i < 300; ++i)
+                expected += std::to_string(i) + "\r\n";
+            expected += "after\r\n";
+            std::ifstream read(file.path, std::ios::binary);
+            t.IsTrue(std::string(std::istreambuf_iterator<char>(read), {}) == expected, "the file should have every line, in order, with its ends as always");
+        });
+
+        tc.Run("a stream that is not a file is left as it is", [](TestCase &t)
+        {
+            std::FILE *stream = nullptr;
+            t.IsTrue(fopen_s(&stream, "NUL", "w") == 0 && stream != nullptr, "the device should open");
+            if (stream == nullptr)
+                return;
+            {
+                const ps2_host::LogStream log(stream);
+                t.IsTrue(!log.running(), "only a file makes whoever writes to it wait for the disc");
+            }
+            std::fclose(stream);
+        });
+#endif
     });
 }

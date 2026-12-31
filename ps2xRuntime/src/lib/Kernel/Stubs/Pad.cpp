@@ -1,6 +1,10 @@
 #include "Common.h"
 #include "Pad.h"
 #include "Helpers/PadKeyboard.h"
+#include "runtime/ps2_host_vibration.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace ps2_stubs
 {
@@ -706,17 +710,31 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 
+    // The motors: of the first controller only, which is the one of whoever plays here.
+    static ps2_host::ActuatorMap g_actuators;
+
     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        if (const uint8_t *bytes = getConstMemPtr(rdram, getRegU32(ctx, 6)); bytes != nullptr && getRegU32(ctx, 4) == 0u)
+        {
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            g_actuators.align(bytes);
+        }
         setReturnS32(ctx, 1);
     }
 
     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        if (const uint8_t *bytes = getConstMemPtr(rdram, getRegU32(ctx, 6)); bytes != nullptr && getRegU32(ctx, 4) == 0u)
+        {
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            const uint32_t motors = g_actuators.motors(bytes), before = ps2_host::g_motors.exchange(motors, std::memory_order_relaxed);
+            static const bool log = std::getenv("PS2X_VIBRATION_LOG") != nullptr;
+            if (log && motors != before)
+                std::fprintf(stderr, "[motors] %.2f small %u big %u\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), motors >> 8u, motors & 0xFFu);
+        }
         setReturnS32(ctx, 1);
     }
 
