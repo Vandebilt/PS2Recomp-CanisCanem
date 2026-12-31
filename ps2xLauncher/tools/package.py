@@ -4,7 +4,7 @@ it needs, and how to make the few files of the disc that have to be different (m
 looked at when it is done; the program is the one of the game, translated.
 
     python package.py --game games/bully.txt --disc F:/ --launcher Launcher.exe --program ps2EntryRunner.exe --libraries <their folder>
-                      [--fixes <PS2X_DISC_FIXES>] [--languages <PS2X_LANGUAGES>] --to <a new folder>
+                      [--fixes <PS2X_DISC_FIXES>] [--languages <PS2X_LANGUAGES>] [--icon <picture.ico>] --to <a new folder>
 
 Only in Windows.
 """
@@ -67,21 +67,34 @@ def libraries_of(path):
     return names
 
 
-def set_icon(program, icon):
-    """With the name that the window of the game looks for."""
+def set_icon(program, icon, name):
+    """In the place of those that the program had with that name, which is a text or a number."""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.BeginUpdateResourceW.restype = wintypes.HANDLE
+    kernel.LoadLibraryExW.restype = kernel.BeginUpdateResourceW.restype = wintypes.HANDLE
+    kernel.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    kernel.FreeLibrary.argtypes = [wintypes.HANDLE]
     kernel.UpdateResourceW.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.LPVOID, wintypes.WORD, wintypes.LPVOID, wintypes.DWORD]
     kernel.EndUpdateResourceW.argtypes = [wintypes.HANDLE, wintypes.BOOL]
-    data, name = icon.read_bytes(), ctypes.create_unicode_buffer("GLFW_ICON")
+    each = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.LPVOID, wintypes.LPVOID, wintypes.WORD, wintypes.LPVOID)
+    kernel.EnumResourceLanguagesW.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.LPVOID, each, wintypes.LPVOID]
+    text = ctypes.create_unicode_buffer(name) if isinstance(name, str) else None
+    name = ctypes.cast(text, ctypes.c_void_p) if text else name
+
+    old, module = [], kernel.LoadLibraryExW(str(program), None, 2) # only to read it
+    for kind, which in [(14, name)] + [(3, i) for i in range(1, 64)]:
+        kernel.EnumResourceLanguagesW(module, kind, which, each(lambda _, kind, __, language, ___, which=which: old.append((kind, which, language)) or True), None)
+    kernel.FreeLibrary(module)
+    data = icon.read_bytes()
     update, group = kernel.BeginUpdateResourceW(str(program), False), data[:6]
     done = bool(update)
+    for kind, which, language in old:
+        done = done and kernel.UpdateResourceW(update, kind, which, language, None, 0)
     for i in range(struct.unpack_from("<H", data, 4)[0]):
         entry = data[6 + 16 * i:22 + 16 * i]
         size, at = struct.unpack_from("<2I", entry, 8)
         done = done and kernel.UpdateResourceW(update, 3, i + 1, 0, data[at:at + size], size)
         group += entry[:12] + struct.pack("<H", i + 1)
-    done = done and kernel.UpdateResourceW(update, 14, ctypes.cast(name, ctypes.c_void_p), 0, group, len(group))
+    done = done and kernel.UpdateResourceW(update, 14, name, 0, group, len(group))
     if not done or not kernel.EndUpdateResourceW(update, False):
         raise ctypes.WinError(ctypes.get_last_error())
 
@@ -114,6 +127,7 @@ if __name__ == "__main__":
         words.add_argument("--" + word, required=True, type=pathlib.Path)
     for word in ("fixes", "languages"):
         words.add_argument("--" + word, type=pathlib.Path)
+    words.add_argument("--icon", type=pathlib.Path, default=pathlib.Path(__file__).parents[1] / "src" / "launcher.ico")
     given = words.parse_args()
     game = dict((part.strip() for part in line.split("=", 1)) for line in given.game.read_text("utf-8").splitlines() if "=" in line and line[0] != "#")
     elf = given.disc / game["program"]
@@ -136,7 +150,8 @@ if __name__ == "__main__":
             if source is not None and not (own / source.name).exists():
                 shutil.copyfile(source, own / source.name)
                 waiting.append(own / source.name)
-    set_icon(program, pathlib.Path(__file__).parents[1] / "src" / "launcher.ico")
+    set_icon(program, given.icon, "GLFW_ICON") # the name that the window of the game looks for
+    set_icon(given.to / f"{game['title']}.exe", given.icon, 1)
     folders = {name: folder for name, folder in (("fixes", given.fixes), ("languages", given.languages)) if folder}
     (own / "fixes.bin").write_bytes(make_fixes.make(given.disc, folders))
     serial = game["program"].replace("_", "-").replace(".", "")
