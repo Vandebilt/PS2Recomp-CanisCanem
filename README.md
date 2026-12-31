@@ -205,7 +205,7 @@ python ps2xLauncher/tools/package.py --game ps2xLauncher/games/bully.txt --disc 
 
 * No file of the disc goes in it: the script stops if it finds one. The few files that the game needs a little different (`--fixes`, `--languages`) are made on the player's computer, out of their own disc and of the bytes that are new.
 * The executable is the program of the game, translated. Whether you may hand it out is for you to find out.
-* Saved games and settings are kept in `Saved Games\<title>` of each user, so the folder has nothing personal in it.
+* Saved games, settings and logs are kept in the folder `player`, next to the launcher, or in `Saved Games\<title>` where Windows does not let it write there. Take `player` out before giving a copy to somebody else: it is personal, and it says where the ISO was.
 
 ### Limitations
  

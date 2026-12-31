@@ -82,6 +82,25 @@ namespace
         return text;
     }
 
+    // What belongs to whoever plays is next to the launcher, so that all of a game is in one folder that can be moved or copied. Where
+    // Windows does not let it write there, as in Program Files, it goes to the saved games of the user.
+    Path playerFolder(const Path &home, const std::wstring &title)
+    {
+        std::error_code ignored;
+        const Path own = home / "player", trial = own / "trial.txt";
+        if (writeText(trial, {}))
+        {
+            std::filesystem::remove(trial, ignored);
+            return own;
+        }
+        PWSTR folder = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, KF_FLAG_CREATE, nullptr, &folder)))
+            return {};
+        const Path other = Path(folder) / title;
+        CoTaskMemFree(folder);
+        return other;
+    }
+
     enum class Stage
     {
         empty, // no image has been chosen
@@ -813,14 +832,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     LocalFree(words);
     const std::wstring title = wide(info->title);
     if (player.empty())
-    {
-        // Apart from the launcher, whose folder can then be given to somebody else as it is.
-        PWSTR folder = nullptr;
-        if (FAILED(SHGetKnownFolderPath(FOLDERID_SavedGames, KF_FLAG_CREATE, nullptr, &folder)))
-            return 1;
-        player = Path(folder) / title;
-        CoTaskMemFree(folder);
-    }
+        player = playerFolder(home, title);
+    if (player.empty())
+        return 1;
 
     // Only one at a time for each folder: the second one brings the first to the front.
     const std::string name = hexOf(sha256(player.c_str(), player.native().size() * sizeof(wchar_t)));

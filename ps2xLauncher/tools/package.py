@@ -29,7 +29,8 @@ ESPAÑOL
 La próxima vez se acuerda de él. En el juego, F4 enseña las teclas y F10 abre los ajustes.
 
 Hace falta Windows 10 u 11 de 64 bits, un procesador con AVX2 y una tarjeta gráfica con Vulkan.
-Las partidas y los ajustes se guardan en la carpeta "Juegos guardados\\{title}" de tu usuario, no aquí.
+Las partidas y los ajustes se guardan aquí mismo, en la carpeta "player". Para una copia de seguridad, guarda esa carpeta;
+si le pasas el juego a alguien, bórrala antes de tu copia.
 Windows puede avisar la primera vez, porque el programa no está firmado.
 El juego no viene en esta carpeta: hace falta tu propio disco.
 
@@ -39,7 +40,8 @@ ENGLISH
 It remembers it from then on. In the game, F4 shows the keys and F10 opens the settings.
 
 It needs Windows 10 or 11 (64 bits), a processor with AVX2 and a graphics card with Vulkan.
-Saved games and settings are kept in the folder "Saved Games\\{title}" of your user, not here.
+Saved games and settings are kept right here, in the folder "player". To back them up, keep a copy of it; before giving the
+game to somebody else, take it out of your copy.
 Windows may warn you the first time, because the program is not signed.
 The game does not come in this folder: your own disc is needed.
 
