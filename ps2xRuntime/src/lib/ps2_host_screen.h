@@ -1318,30 +1318,13 @@ void main()
             write(m_text, text, at.x + 24.0f * u, at.y + 9.0f * u, size, kInk);
         }
 
-        // The window redraws at the monitor's rate whatever the game is doing, so any frame counter on it reads 60. This shows
-        // what the game delivers instead: its new pictures per second and its speed in guest vblanks (60 is full speed).
-        // The resolution that the renderer works at now, which may be less than the one that was asked for.
-        const char *resolution() const
-        {
-            if (m_renderer != nullptr && m_renderer->drawsNatively())
-                return TextFormat("%d x %d", m_nativeSet[0], m_nativeSet[1]);
-            for (const SettingRow &row : kSettingRows)
-            {
-                for (const SettingChoice &choice : row.choices)
-                {
-                    if (row.field == &Settings::samples && choice.text != nullptr && choice.value == samples())
-                        return say(choice.text);
-                }
-            }
-            return "";
-        }
-
+        // The window redraws at the monitor's rate whatever the game is doing, so any frame counter on it reads the same all the time. This
+        // shows what the game delivers instead: its new pictures per second.
         void drawRates() const
         {
             if (m_now.showRates == 0)
                 return;
-            const std::string text = std::string(TextFormat(say("Real FPS: %.0f    Game speed: %.0f%%    F4: keys    F10: settings"), m_rates.picturesPerSecond,
-                                                            m_rates.vblanksPerSecond * 100.0 / refreshRate.load(std::memory_order_relaxed))) + "    " + resolution();
+            const std::string text = TextFormat("FPS: %.0f", m_rates.picturesPerSecond);
             constexpr float kSize = 26.0f;
             DrawRectangle(8, 8, static_cast<int>(widthOf(m_text, text.c_str(), kSize)) + 24, 38, Fade(BLACK, 0.6f));
             write(m_text, text.c_str(), 20.0f, 13.0f, kSize, RAYWHITE);

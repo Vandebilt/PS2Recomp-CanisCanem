@@ -26,7 +26,7 @@ ABOUT = """{title}
 ESPAÑOL
 1. Haz una copia ISO de tu disco de {title} para PlayStation 2 ({serial}).
 2. Abre "{title}.exe", elige ese ISO (o arrástralo a la ventana) y pulsa Jugar.
-La próxima vez se acuerda de él. En el juego, F10 abre los ajustes.
+La próxima vez se acuerda de él. En el juego, F4 enseña las teclas y F10 abre los ajustes.
 
 Hace falta Windows 10 u 11 de 64 bits, un procesador con AVX2 y una tarjeta gráfica con Vulkan.
 Las partidas y los ajustes se guardan en la carpeta "Juegos guardados\\{title}" de tu usuario, no aquí.
@@ -36,7 +36,7 @@ El juego no viene en esta carpeta: hace falta tu propio disco.
 ENGLISH
 1. Make an ISO copy of your {title} disc for PlayStation 2 ({serial}).
 2. Open "{title}.exe", choose that ISO (or drag it to the window) and press Play.
-It remembers it from then on. In the game, F10 opens the settings.
+It remembers it from then on. In the game, F4 shows the keys and F10 opens the settings.
 
 It needs Windows 10 or 11 (64 bits), a processor with AVX2 and a graphics card with Vulkan.
 Saved games and settings are kept in the folder "Saved Games\\{title}" of your user, not here.

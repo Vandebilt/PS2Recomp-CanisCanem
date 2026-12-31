@@ -218,9 +218,6 @@ namespace ps2_host
         {"close the game", "cerrar el juego", "quitter le jeu", "Spiel beenden", "chiudi il gioco", "fechar o jogo"},
         {"Tab:  picture, mouse and sound settings", "Tab:  ajustes de imagen, ratón y sonido", "Tab :  réglages de l'image, de la souris et du son",
          "Tab:  Einstellungen für Bild, Maus und Ton", "Tab:  impostazioni di immagine, mouse e audio", "Tab:  ajustes de imagem, mouse e som"},
-        {"Real FPS: %.0f    Game speed: %.0f%%    F4: keys    F10: settings", "FPS reales: %.0f    Velocidad del juego: %.0f%%    F4: teclas    F10: ajustes",
-         "FPS réels : %.0f    Vitesse du jeu : %.0f%%    F4 : touches    F10 : réglages", "Echte FPS: %.0f    Spieltempo: %.0f%%    F4: Tasten    F10: Einstellungen",
-         "FPS reali: %.0f    Velocità del gioco: %.0f%%    F4: tasti    F10: impostazioni", "FPS reais: %.0f    Velocidade do jogo: %.0f%%    F4: teclas    F10: ajustes"},
 
         // the page of the keys
         {"Keyboard and mouse", "Teclado y ratón", "Clavier et souris", "Tastatur und Maus", "Tastiera e mouse", "Teclado e mouse"},
